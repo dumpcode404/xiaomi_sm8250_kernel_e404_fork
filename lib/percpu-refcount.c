@@ -366,23 +366,15 @@ EXPORT_SYMBOL_GPL(percpu_ref_kill_and_confirm);
 void percpu_ref_reinit(struct percpu_ref *ref)
 {
 	WARN_ON_ONCE(!percpu_ref_is_zero(ref));
-
 	percpu_ref_resurrect(ref);
 }
 EXPORT_SYMBOL_GPL(percpu_ref_reinit);
 
 /**
- * percpu_ref_resurrect - modify a percpu refcount from dead to live
- * @ref: perpcu_ref to resurrect
+ * percpu_ref_resurrect - restore a killed reference with live users
+ * @ref: dead reference that has not been exited
  *
- * Modify @ref so that it's in the same state as before percpu_ref_kill() was
- * called. @ref must be dead but must not yet have exited.
- *
- * If @ref->release() frees @ref then the caller is responsible for
- * guaranteeing that @ref->release() does not get called while this
- * function is in progress.
- *
- * Note that percpu_ref_tryget[_live]() are safe to perform on @ref while
+ * The caller must ensure the release callback cannot free @ref while
  * this function is in progress.
  */
 void percpu_ref_resurrect(struct percpu_ref *ref)
@@ -392,7 +384,7 @@ void percpu_ref_resurrect(struct percpu_ref *ref)
 
 	spin_lock_irqsave(&percpu_ref_switch_lock, flags);
 
-	WARN_ON_ONCE(!percpu_ref_is_dying(ref));
+	WARN_ON_ONCE(!(ref->percpu_count_ptr & __PERCPU_REF_DEAD));
 	WARN_ON_ONCE(__ref_is_percpu(ref, &percpu_count));
 
 	ref->percpu_count_ptr &= ~__PERCPU_REF_DEAD;
