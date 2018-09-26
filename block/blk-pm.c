@@ -91,7 +91,7 @@ int blk_pre_runtime_suspend(struct request_queue *q)
 	WARN_ON_ONCE(q->rpm_status != RPM_ACTIVE);
 
 	spin_lock_irq(q->queue_lock);
-	q->rpm_status = RPM_SUSPENDING;
+	WRITE_ONCE(q->rpm_status, RPM_SUSPENDING);
 	spin_unlock_irq(q->queue_lock);
 
 	/*
@@ -126,7 +126,7 @@ int blk_pre_runtime_suspend(struct request_queue *q)
 
 	if (ret < 0) {
 		spin_lock_irq(q->queue_lock);
-		q->rpm_status = RPM_ACTIVE;
+		WRITE_ONCE(q->rpm_status, RPM_ACTIVE);
 		pm_runtime_mark_last_busy(q->dev);
 		spin_unlock_irq(q->queue_lock);
 
@@ -157,9 +157,9 @@ void blk_post_runtime_suspend(struct request_queue *q, int err)
 
 	spin_lock_irq(q->queue_lock);
 	if (!err) {
-		q->rpm_status = RPM_SUSPENDED;
+		WRITE_ONCE(q->rpm_status, RPM_SUSPENDED);
 	} else {
-		q->rpm_status = RPM_ACTIVE;
+		WRITE_ONCE(q->rpm_status, RPM_ACTIVE);
 		pm_runtime_mark_last_busy(q->dev);
 	}
 	spin_unlock_irq(q->queue_lock);
@@ -186,7 +186,7 @@ void blk_pre_runtime_resume(struct request_queue *q)
 		return;
 
 	spin_lock_irq(q->queue_lock);
-	q->rpm_status = RPM_RESUMING;
+	WRITE_ONCE(q->rpm_status, RPM_RESUMING);
 	spin_unlock_irq(q->queue_lock);
 }
 EXPORT_SYMBOL(blk_pre_runtime_resume);
@@ -217,14 +217,14 @@ void blk_post_runtime_resume(struct request_queue *q, int err)
 
 	if (err && !q->mq_ops) {
 		spin_lock_irq(q->queue_lock);
-		q->rpm_status = RPM_SUSPENDED;
+		WRITE_ONCE(q->rpm_status, RPM_SUSPENDED);
 		spin_unlock_irq(q->queue_lock);
 		return;
 	}
 
 	spin_lock_irq(q->queue_lock);
 	old_status = q->rpm_status;
-	q->rpm_status = RPM_ACTIVE;
+	WRITE_ONCE(q->rpm_status, RPM_ACTIVE);
 	if (!q->mq_ops)
 		__blk_run_queue(q);
 	pm_runtime_mark_last_busy(q->dev);
@@ -259,7 +259,7 @@ void blk_set_runtime_active(struct request_queue *q)
 
 	spin_lock_irq(q->queue_lock);
 	old_status = q->rpm_status;
-	q->rpm_status = RPM_ACTIVE;
+	WRITE_ONCE(q->rpm_status, RPM_ACTIVE);
 	pm_runtime_mark_last_busy(q->dev);
 	pm_request_autosuspend(q->dev);
 	spin_unlock_irq(q->queue_lock);
