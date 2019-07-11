@@ -762,7 +762,7 @@ do {									      \
  * The no-tracing version of rcu_dereference_raw() must not call
  * rcu_read_lock_held().
  */
-#define rcu_dereference_raw_notrace(p) \
+#define rcu_dereference_raw_check(p) \
 	__rcu_dereference_check((p), __UNIQUE_ID(rcu), 1, __rcu)
 
 /**
