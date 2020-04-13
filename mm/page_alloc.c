@@ -74,6 +74,9 @@
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
 #include "internal.h"
+#ifdef CONFIG_ONEPLUS_MEM_MONITOR
+#include <linux/oem/memory_monitor.h>
+#endif
 
 atomic_long_t kswapd_waiters = ATOMIC_LONG_INIT(0);
 
@@ -4887,6 +4890,9 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	int reserve_flags;
 	bool woke_kswapd = false;
 	bool used_vmpressure = false;
+#ifdef CONFIG_ONEPLUS_MEM_MONITOR
+	unsigned long oneplus_alloc_start = jiffies;
+#endif
 
 	/*
 	 * Costly __GFP_NORETRY callers have a cheap fallback, so don't stall
@@ -5181,6 +5187,10 @@ got_pg:
 	if (!page)
 		warn_alloc(gfp_mask, ac->nodemask,
 				"page allocation failure: order:%u", order);
+#ifdef CONFIG_ONEPLUS_MEM_MONITOR
+	memory_alloc_monitor(gfp_mask, order,
+			jiffies_to_msecs(jiffies - oneplus_alloc_start));
+#endif
 	return page;
 }
 

@@ -20,3 +20,50 @@ config OPLUS_STUB_NODES
 	default y
 	help
 	 Select this to enable dummy stubs for missing oplus procfs and sysfs nodes
+
+config ONEPLUS_HEALTHINFO
+	bool "OnePlus healthinfo proc monitor"
+	depends on OPLUS_PORT
+	default y
+	help
+	  /proc/oneplus_healthinfo stats (iowait, sched latency,
+	  cpu loading, alloc wait) used by the Oplus health HAL.
+
+config ONEPLUS_MEM_MONITOR
+	bool "OnePlus memory allocation monitor"
+	depends on ONEPLUS_HEALTHINFO
+	default y
+	help
+	  Page-allocation stall accounting feeding healthinfo.
+
+config PARAM_READ_WRITE
+	bool "OEM param partition read/write"
+	depends on OPLUS_PORT
+	default y
+	help
+	  /dev/param misc device over the param partition, plus the
+	  get/set_param_by_index_and_offset kernel API.
+
+config OEM_BOOT_MODE
+	bool "OEM boot mode detection"
+	depends on OPLUS_PORT
+	default y
+	help
+	  Parses androidboot.* cmdline tokens (ftm mode, project,
+	  hw/rf versions) for other OEM drivers.
+
+config PSTORE_DEVICE_INFO
+	bool "Log device info to pstore"
+	depends on PSTORE && PARAM_READ_WRITE && OEM_BOOT_MODE
+	default y
+	help
+	  OnePlus device-info records in pstore (no-op discard on
+	  munch, which carves no device-info zone in DT).
+
+config OPLUS_PANIC_FLUSH
+	bool "Flush block devices on panic"
+	depends on OPLUS_PORT
+	default y
+	help
+	  Background thread flushing mounted block devices when the
+	  kernel panics, to reduce data loss on crash.

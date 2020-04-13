@@ -137,6 +137,10 @@ EXPORT_SYMBOL(nmi_panic);
  *
  *	This function never returns.
  */
+#ifdef CONFIG_OPLUS_PANIC_FLUSH
+extern int panic_flush_device_cache(int timeout);
+#endif
+
 void panic(const char *fmt, ...)
 {
 	static char buf[1024];
@@ -178,6 +182,9 @@ void panic(const char *fmt, ...)
 
 	console_verbose();
 	bust_spinlocks(1);
+#ifdef CONFIG_OPLUS_PANIC_FLUSH
+	panic_flush_device_cache(2000);
+#endif
 	va_start(args, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, args);
 	va_end(args);
