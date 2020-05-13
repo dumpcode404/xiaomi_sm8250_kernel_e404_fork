@@ -12,6 +12,7 @@
 #include <linux/device.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/kmsg_dump.h>
 #include <linux/list.h>
 #include <linux/pstore.h>
 #include <linux/types.h>
