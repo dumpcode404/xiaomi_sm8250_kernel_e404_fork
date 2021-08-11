@@ -124,6 +124,8 @@ static inline void __blk_get_queue(struct request_queue *q)
 	kobject_get(&q->kobj);
 }
 
+void __blk_rq_init(struct request_queue *q, struct request *rq);
+
 static inline bool
 is_flush_rq(struct request *req, struct blk_mq_hw_ctx *hctx)
 {
