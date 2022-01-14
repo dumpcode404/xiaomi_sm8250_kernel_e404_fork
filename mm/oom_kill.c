@@ -1222,13 +1222,17 @@ SYSCALL_DEFINE2(process_mrelease, int, pidfd, unsigned int, flags)
 	if (!reap)
 		goto drop_mm;
 
-	if (!down_read_trylock(&mm->mmap_sem)) {
-		ret = -EAGAIN;
+	if (mmap_read_lock_killable(mm)) {
+		ret = -EINTR;
 		goto drop_mm;
 	}
-	if (!__oom_reap_task_mm(mm))
+	/*
+	 * Check MMF_OOM_SKIP again under mmap_read_lock protection to ensure
+	 * possible change in exit_mmap is seen
+	 */
+	if (!test_bit(MMF_OOM_SKIP, &mm->flags) && !__oom_reap_task_mm(mm))
 		ret = -EAGAIN;
-	up_read(&mm->mmap_sem);
+	mmap_read_unlock(mm);
 
 drop_mm:
 	mmdrop(mm);
