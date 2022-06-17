@@ -948,9 +948,8 @@ out:
 }
 
 /*
- * For blk-mq devices, we default to using mq-deadline, if available, for single
- * queue devices.  If deadline isn't available OR we have multiple queues,
- * default to "none".
+ * Only select a default scheduler for single hardware queues.
+ * Prefer SSG on non-zoned queues and retain the existing fallback.
  */
 int elevator_init_mq(struct request_queue *q)
 {
@@ -965,12 +964,22 @@ int elevator_init_mq(struct request_queue *q)
 	if (unlikely(q->elevator))
 		goto out;
 
-	if (IS_ENABLED(CONFIG_MQ_IOSCHED_SSG)) {
+	if (IS_ENABLED(CONFIG_MQ_IOSCHED_SSG) && !blk_queue_is_zoned(q)) {
 		e = elevator_get(q, "ssg", false);
+		if (e) {
+			if (!blk_mq_init_sched(q, e))
+				return 0;
+			elevator_put(e);
+			q->nr_requests = q->tag_set->queue_depth;
+		}
+	}
+
+	if (IS_ENABLED(CONFIG_IOSCHED_BFQ)) {
+		e = elevator_get(q, "bfq", false);
 		if (!e)
 			goto out;
 	} else {
-		e = elevator_get(q, "none", false);
+		e = elevator_get(q, "mq-deadline", false);
 		if (!e)
 			goto out;
 	}
