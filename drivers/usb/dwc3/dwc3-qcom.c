@@ -58,6 +58,7 @@ struct dwc3_qcom {
 
 	enum usb_dr_mode	mode;
 	bool			is_suspended;
+	bool			wakeup_irqs_armed;
 	bool			pm_suspended;
 };
 
@@ -227,13 +228,27 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
 	}
 }
 
-static int dwc3_qcom_suspend(struct dwc3_qcom *qcom)
+static void dwc3_qcom_set_wakeup_irqs(struct dwc3_qcom *qcom, bool arm)
+{
+	if (qcom->wakeup_irqs_armed == arm)
+		return;
+
+	if (arm)
+		dwc3_qcom_enable_interrupts(qcom);
+	else
+		dwc3_qcom_disable_interrupts(qcom);
+
+	qcom->wakeup_irqs_armed = arm;
+}
+
+static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 {
 	u32 val;
 	int i;
 
+	/* System sleep can change the wake policy with clocks already off. */
 	if (qcom->is_suspended)
-		return 0;
+		goto set_wakeup;
 
 	val = readl(qcom->qscratch_base + PWR_EVNT_IRQ_STAT_REG);
 	if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
@@ -242,10 +257,10 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom)
 	for (i = qcom->num_clocks - 1; i >= 0; i--)
 		clk_disable_unprepare(qcom->clks[i]);
 
-	if (device_may_wakeup(qcom->dev))
-		dwc3_qcom_enable_interrupts(qcom);
-
 	qcom->is_suspended = true;
+
+set_wakeup:
+	dwc3_qcom_set_wakeup_irqs(qcom, wakeup);
 
 	return 0;
 }
@@ -258,9 +273,6 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom)
 	if (!qcom->is_suspended)
 		return 0;
 
-	if (device_may_wakeup(qcom->dev))
-		dwc3_qcom_disable_interrupts(qcom);
-
 	for (i = 0; i < qcom->num_clocks; i++) {
 		ret = clk_prepare_enable(qcom->clks[i]);
 		if (ret < 0) {
@@ -269,6 +281,9 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom)
 			return ret;
 		}
 	}
+
+	/* Leave wakeup armed if clock enable fails and resume is retried. */
+	dwc3_qcom_set_wakeup_irqs(qcom, false);
 
 	/* Clear existing events from PHY related to L2 in/out */
 	dwc3_qcom_setbits(qcom->qscratch_base, PWR_EVNT_IRQ_STAT_REG,
@@ -574,7 +589,7 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
 	int ret = 0;
 
-	ret = dwc3_qcom_suspend(qcom);
+	ret = dwc3_qcom_suspend(qcom, device_may_wakeup(dev));
 	if (!ret)
 		qcom->pm_suspended = true;
 
@@ -586,7 +601,11 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
 	int ret;
 
-	ret = dwc3_qcom_resume(qcom);
+	/* Restore runtime wakeup without resuming a suspended device. */
+	if (qcom->is_suspended && pm_runtime_status_suspended(dev))
+		ret = dwc3_qcom_suspend(qcom, true);
+	else
+		ret = dwc3_qcom_resume(qcom);
 	if (!ret)
 		qcom->pm_suspended = false;
 
@@ -597,7 +616,7 @@ static int __maybe_unused dwc3_qcom_runtime_suspend(struct device *dev)
 {
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
 
-	return dwc3_qcom_suspend(qcom);
+	return dwc3_qcom_suspend(qcom, true);
 }
 
 static int __maybe_unused dwc3_qcom_runtime_resume(struct device *dev)
