@@ -1129,6 +1129,10 @@ struct rq {
 	/* Must be inspected within a rcu lock section */
 	struct cpuidle_state	*idle_state;
 #endif
+#ifdef CONFIG_CPUSETS
+	/* Only used while holding this rq lock. */
+	cpumask_t		cpuset_mask;
+#endif
 };
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -1347,6 +1351,7 @@ struct rq_flags {
 #define SCA_CHECK		0x01
 #define SCA_MIGRATE_DISABLE	0x02
 #define SCA_MIGRATE_ENABLE	0x04
+#define SCA_CPUSET		0x08
 
 static inline bool is_migration_disabled(struct task_struct *p)
 {
