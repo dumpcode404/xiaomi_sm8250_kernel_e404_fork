@@ -1885,6 +1885,8 @@ cannot_expand:
 		vma_set_anonymous(vma);
 	}
 
+	/* Lock the VMA since it is modified after insertion into VMA tree */
+	vma_start_write(vma);
 	if (vma_link(mm, vma)) {
 		error = -ENOMEM;
 		if (file)
