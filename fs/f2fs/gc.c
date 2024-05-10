@@ -1548,8 +1548,7 @@ next_step:
 			int err;
 
 			inode = f2fs_iget(sb, dni.ino);
-			if (IS_ERR(inode) || is_bad_inode(inode) ||
-					special_file(inode->i_mode))
+			if (IS_ERR(inode))
 				continue;
 
 			if (f2fs_has_inline_data(inode)) {
@@ -1559,6 +1558,11 @@ next_step:
 					"inode %lx has both inline_data flag and "
 					"data block, nid=%u, ofs_in_node=%u",
 					inode->i_ino, dni.nid, ofs_in_node);
+				continue;
+			}
+
+			if (is_bad_inode(inode) || special_file(inode->i_mode)) {
+				iput(inode);
 				continue;
 			}
 
