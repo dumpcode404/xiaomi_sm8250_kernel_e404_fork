@@ -13,4 +13,5 @@ obj-$(CONFIG_OPLUS_PANIC_FLUSH) += panic_flush.o
 obj-$(CONFIG_OPLUS_HANS) += oplus_hans.o
 obj-$(CONFIG_OPLUS_SUBSYS_SLEEP_MONITOR) += oplus_subsys_sleep_monitor.o
 obj-$(CONFIG_OPLUS_TOUCH_DISPLAY_NODES) += oplus_touch_display_nodes.o
+obj-$(CONFIG_OPLUS_NWPOWER) += oplus_nwpower.o oplus_ipv6_rto.o
 endif

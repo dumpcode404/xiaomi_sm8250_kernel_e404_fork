@@ -90,3 +90,11 @@ config OPLUS_TOUCH_DISPLAY_NODES
 	help
 	  /proc/touchpanel/* and /proc/oplus_display/* nodes probed
 	  by ColorOS touch/display services.
+
+config OPLUS_NWPOWER
+	bool "Oplus network power management"
+	depends on OPLUS_PORT
+	default y
+	help
+	  Socket blacklist / TCP timestamp control / wakeup-reason
+	  accounting used by the ColorOS network power daemon.
