@@ -68,7 +68,7 @@ enum mem_cgroup_protection {
 struct mem_cgroup_reclaim_cookie {
 	pg_data_t *pgdat;
 	int priority;
-	unsigned int generation;
+	int generation;
 };
 
 #ifdef CONFIG_MEMCG
@@ -104,7 +104,7 @@ struct mem_cgroup_stat_cpu {
 struct mem_cgroup_reclaim_iter {
 	struct mem_cgroup *position;
 	/* scan generation, increased every round-trip */
-	unsigned int generation;
+	atomic_t generation;
 };
 
 struct lruvec_stat {

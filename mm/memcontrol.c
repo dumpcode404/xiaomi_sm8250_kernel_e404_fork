@@ -944,13 +944,15 @@ struct mem_cgroup *mem_cgroup_iter(struct mem_cgroup *root,
 
 	rcu_read_lock();
 restart:
+	memcg = NULL;
+
 	if (reclaim) {
 		struct mem_cgroup_per_node *mz;
 
 		mz = mem_cgroup_nodeinfo(root, reclaim->pgdat->node_id);
 		iter = &mz->iter[reclaim->priority];
 
-		if (prev && reclaim->generation != iter->generation)
+		if (prev && reclaim->generation != atomic_read(&iter->generation))
 			goto out_unlock;
 
 		while (1) {
@@ -969,8 +971,7 @@ restart:
 		}
 	}
 
-	if (pos)
-		css = &pos->css;
+	css = pos ? &pos->css : NULL;
 
 	for (;;) {
 		css = css_next_descendant_pre(css, &root->css);
@@ -1000,13 +1001,19 @@ restart:
 		 * thread, so check that the value hasn't changed since we read
 		 * it to avoid reclaiming from the same cgroup twice.
 		 */
-		(void)cmpxchg(&iter->position, pos, memcg);
+		if (cmpxchg(&iter->position, pos, memcg) != pos) {
+			if (memcg && memcg != root_mem_cgroup)
+				css_put(&memcg->css);
+			if (pos)
+				css_put(&pos->css);
+			goto restart;
+		}
 
 		if (pos)
 			css_put(&pos->css);
 
 		if (!memcg) {
-			iter->generation++;
+			atomic_inc(&iter->generation);
 
 			/*
 			 * Reclaimers share the hierarchy walk, and a
@@ -1017,7 +1024,7 @@ restart:
 			if (!prev)
 				goto restart;
 		} else if (!prev)
-			reclaim->generation = iter->generation;
+			reclaim->generation = atomic_read(&iter->generation);
 	}
 
 out_unlock:
