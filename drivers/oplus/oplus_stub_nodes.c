@@ -471,6 +471,52 @@ static ssize_t smartchg_soh_support_show(struct device *dev, struct device_attri
 }
 static DEVICE_ATTR_RO(smartchg_soh_support);
 
+/* Real power_supply-backed values for the hybrid oplus_chg layer. */
+static int oplus_chg_read_prop(const char *psy_name,
+			       enum power_supply_property prop, int *out)
+{
+	struct power_supply *psy;
+	union power_supply_propval val = { 0 };
+
+	psy = power_supply_get_by_name(psy_name);
+	if (!psy)
+		return -ENODEV;
+	if (power_supply_get_property(psy, prop, &val)) {
+		power_supply_put(psy);
+		return -EINVAL;
+	}
+	power_supply_put(psy);
+	*out = val.intval;
+	return 0;
+}
+
+#define OPLUS_CHG_SHOW(_name, _psy, _prop) \
+static ssize_t _name##_show(struct device *dev, struct device_attribute *attr, char *buf) { \
+	int v = 0; \
+	oplus_chg_read_prop(_psy, _prop, &v); \
+	return scnprintf(buf, PAGE_SIZE, "%d\n", v); \
+}
+
+OPLUS_CHG_SHOW(batt_capacity, "battery", POWER_SUPPLY_PROP_CAPACITY)
+OPLUS_CHG_SHOW(batt_voltage_now, "battery", POWER_SUPPLY_PROP_VOLTAGE_NOW)
+OPLUS_CHG_SHOW(batt_current_now, "battery", POWER_SUPPLY_PROP_CURRENT_NOW)
+OPLUS_CHG_SHOW(batt_temp, "battery", POWER_SUPPLY_PROP_TEMP)
+OPLUS_CHG_SHOW(batt_status, "battery", POWER_SUPPLY_PROP_STATUS)
+OPLUS_CHG_SHOW(batt_health, "battery", POWER_SUPPLY_PROP_HEALTH)
+OPLUS_CHG_SHOW(usb_online, "usb", POWER_SUPPLY_PROP_ONLINE)
+OPLUS_CHG_SHOW(usb_voltage_now, "usb", POWER_SUPPLY_PROP_VOLTAGE_NOW)
+OPLUS_CHG_SHOW(usb_current_now, "usb", POWER_SUPPLY_PROP_CURRENT_NOW)
+
+static DEVICE_ATTR(batt_capacity, 0444, batt_capacity_show, NULL);
+static DEVICE_ATTR(batt_voltage_now, 0444, batt_voltage_now_show, NULL);
+static DEVICE_ATTR(batt_current_now, 0444, batt_current_now_show, NULL);
+static DEVICE_ATTR(batt_temp, 0444, batt_temp_show, NULL);
+static DEVICE_ATTR(batt_status, 0444, batt_status_show, NULL);
+static DEVICE_ATTR(batt_health, 0444, batt_health_show, NULL);
+static DEVICE_ATTR(usb_online, 0444, usb_online_show, NULL);
+static DEVICE_ATTR(usb_voltage_now, 0444, usb_voltage_now_show, NULL);
+static DEVICE_ATTR(usb_current_now, 0444, usb_current_now_show, NULL);
+
 static struct attribute *oplus_chg_battery_attrs[] = {
 	&dev_attr_fast_charge.attr,
 	&dev_attr_fast_chg_type.attr,
@@ -493,6 +539,12 @@ static struct attribute *oplus_chg_battery_attrs[] = {
 	&dev_attr_ui_soc.attr,
 	&dev_attr_smooth_soc.attr,
 	&dev_attr_smartchg_soh_support.attr,
+	&dev_attr_batt_capacity.attr,
+	&dev_attr_batt_voltage_now.attr,
+	&dev_attr_batt_current_now.attr,
+	&dev_attr_batt_temp.attr,
+	&dev_attr_batt_status.attr,
+	&dev_attr_batt_health.attr,
 	NULL,
 };
 static const struct attribute_group oplus_chg_battery_group = {
@@ -500,7 +552,16 @@ static const struct attribute_group oplus_chg_battery_group = {
 };
 
 static ssize_t usb_status_show(struct device *dev, struct device_attribute *attr, char *buf) {
-	return 0;
+	struct power_supply *psy;
+	union power_supply_propval val = { 0 };
+	int status = 0;
+	psy = power_supply_get_by_name("usb");
+	if (psy) {
+		if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_STATUS, &val))
+			status = val.intval;
+		power_supply_put(psy);
+	}
+	return scnprintf(buf, PAGE_SIZE, "%d\n", status);
 }
 static DEVICE_ATTR_RO(usb_status);
 
@@ -524,6 +585,9 @@ static struct attribute *oplus_chg_usb_attrs[] = {
 	&dev_attr_usb_status.attr,
 	&dev_attr_otg_online.attr,
 	&dev_attr_otg_switch.attr,
+	&dev_attr_usb_online.attr,
+	&dev_attr_usb_voltage_now.attr,
+	&dev_attr_usb_current_now.attr,
 	NULL,
 };
 static const struct attribute_group oplus_chg_usb_group = {

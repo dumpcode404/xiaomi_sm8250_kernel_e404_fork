@@ -10,4 +10,7 @@ obj-$(CONFIG_PARAM_READ_WRITE) += param_read_write.o
 obj-$(CONFIG_OEM_BOOT_MODE) += boot_mode.o
 obj-$(CONFIG_PSTORE_DEVICE_INFO) += device_info.o
 obj-$(CONFIG_OPLUS_PANIC_FLUSH) += panic_flush.o
+obj-$(CONFIG_OPLUS_HANS) += oplus_hans.o
+obj-$(CONFIG_OPLUS_SUBSYS_SLEEP_MONITOR) += oplus_subsys_sleep_monitor.o
+obj-$(CONFIG_OPLUS_TOUCH_DISPLAY_NODES) += oplus_touch_display_nodes.o
 endif

@@ -67,3 +67,26 @@ config OPLUS_PANIC_FLUSH
 	help
 	  Background thread flushing mounted block devices when the
 	  kernel panics, to reduce data loss on crash.
+
+config OPLUS_HANS
+	bool "Oplus HANS generic netlink handshake"
+	depends on OPLUS_PORT
+	default y
+	help
+	  Register the "oplus_hans" generic netlink family used by the
+	  ColorOS 16/17 freezer daemon and answer its handshake.
+
+config OPLUS_SUBSYS_SLEEP_MONITOR
+	bool "monitor Qualcomm subsystem sleep"
+	depends on OPLUS_PORT
+	default y
+	help
+	  /proc/sleepmon/* stats for ADSP/CDSP/SLPI from SMEM.
+
+config OPLUS_TOUCH_DISPLAY_NODES
+	bool "Oplus touchpanel/display proc nodes"
+	depends on OPLUS_PORT
+	default y
+	help
+	  /proc/touchpanel/* and /proc/oplus_display/* nodes probed
+	  by ColorOS touch/display services.
