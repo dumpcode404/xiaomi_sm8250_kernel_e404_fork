@@ -6057,10 +6057,13 @@ static inline bool should_continue_reclaim(struct pglist_data *pgdat,
 	/* If compaction would go ahead or the allocation would succeed, stop */
 	for (z = 0; z <= sc->reclaim_idx; z++) {
 		struct zone *zone = &pgdat->node_zones[z];
+		unsigned long watermark = min_wmark_pages(zone);
+
 		if (!managed_zone(zone))
 			continue;
 
-		switch (compaction_suitable(zone, sc->order, 0, sc->reclaim_idx)) {
+		switch (compaction_suitable(zone, sc->order, 0, watermark,
+					    sc->reclaim_idx)) {
 		case COMPACT_SUCCESS:
 		case COMPACT_CONTINUE:
 			return false;
@@ -6301,26 +6304,28 @@ static inline bool compaction_ready(struct zone *zone, struct scan_control *sc)
 	if (task_is_critical() && sc->order > PAGE_ALLOC_COSTLY_ORDER)
 		return true;
 
-	suitable = compaction_suitable(zone, sc->order, 0, sc->reclaim_idx);
-	if (suitable == COMPACT_SUCCESS)
-		/* Allocation should succeed already. Don't reclaim. */
+	/* Allocation can already succeed, nothing to do. */
+	if (zone_watermark_ok(zone, sc->order, min_wmark_pages(zone),
+			      sc->reclaim_idx, 0))
 		return true;
-	if (suitable == COMPACT_SKIPPED)
-		/* Compaction cannot yet proceed. Do reclaim. */
-		return false;
 
 	/*
-	 * Compaction is already possible, but it takes time to run and there
-	 * are potentially other callers using the pages just freed. So proceed
-	 * with reclaim to make a buffer of free pages available to give
-	 * compaction a reasonable chance of completing and allocating the page.
-	 * Note that we won't actually reclaim the whole buffer in one attempt
-	 * as the target watermark in should_continue_reclaim() is lower. But if
-	 * we are already above the high+gap watermark, don't reclaim at all.
+	 * Direct reclaim usually targets the min watermark, but
+	 * compaction takes time to run and there are potentially other
+	 * callers using the pages just freed. So target a higher
+	 * buffer to give compaction a reasonable chance of completing
+	 * and allocating the page.
+	 *
+	 * Note that we won't actually reclaim the whole buffer in one
+	 * attempt as the target watermark in should_continue_reclaim()
+	 * is lower. compaction_suitable() checks the buffer internally
+	 * via the passed high watermark plus the compaction gap.
 	 */
-	watermark = high_wmark_pages(zone) + compact_gap(sc->order);
+	watermark = high_wmark_pages(zone);
+	suitable = compaction_suitable(zone, sc->order, 0, watermark,
+				       sc->reclaim_idx);
 
-	return zone_watermark_ok_safe(zone, 0, watermark, sc->reclaim_idx);
+	return suitable != COMPACT_SKIPPED;
 }
 
 /*
