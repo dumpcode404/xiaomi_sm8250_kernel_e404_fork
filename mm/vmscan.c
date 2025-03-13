@@ -6880,8 +6880,21 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
 			continue;
 
 		mark = high_wmark_pages(zone);
-		if (zone_watermark_ok_safe(zone, order, mark, classzone_idx))
+
+		/*
+		 * In defrag_mode, watermarks must be met in whole
+		 * blocks to avoid polluting allocator fallbacks.
+		 */
+		if (defrag_mode) {
+			if (__zone_watermark_ok(zone, order, mark,
+						classzone_idx, 0,
+						zone_page_state(zone,
+						NR_FREE_PAGES_BLOCKS)))
+				return true;
+		} else if (zone_watermark_ok_safe(zone, order, mark,
+						   classzone_idx)) {
 			return true;
+		}
 	}
 
 	/*

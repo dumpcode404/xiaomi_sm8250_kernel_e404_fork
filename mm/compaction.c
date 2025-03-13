@@ -2054,6 +2054,22 @@ static enum compact_result __compact_finished(struct compact_control *cc)
 	if (!IS_ALIGNED(cc->migrate_pfn, pageblock_nr_pages))
 		return COMPACT_CONTINUE;
 
+	/*
+	 * When defrag_mode is enabled, make kcompactd target
+	 * watermarks in whole pageblocks. Because they can be stolen
+	 * without polluting, no further fallback checks are needed.
+	 */
+	if (defrag_mode && !cc->direct_compaction) {
+		if (__zone_watermark_ok(cc->zone, cc->order,
+					high_wmark_pages(cc->zone),
+					cc->classzone_idx, cc->alloc_flags,
+					zone_page_state(cc->zone,
+							NR_FREE_PAGES_BLOCKS)))
+			return COMPACT_SUCCESS;
+
+		return COMPACT_CONTINUE;
+	}
+
 	/* Direct compactor: Is a suitable page free? */
 	ret = COMPACT_NO_SUITABLE_PAGE;
 	for (order = cc->order; order < MAX_ORDER; order++) {
@@ -2784,7 +2800,16 @@ static bool __maybe_unused kcompactd_node_suitable(pg_data_t *pgdat)
 		if (!populated_zone(zone))
 			continue;
 
+		if (defrag_mode &&
+		    __zone_watermark_ok(zone, pgdat->kcompactd_max_order,
+					high_wmark_pages(zone), classzone_idx,
+					ALLOC_WMARK_HIGH,
+					zone_page_state(zone,
+							NR_FREE_PAGES_BLOCKS)))
+			continue;
+
 		if (compaction_suitable(zone, pgdat->kcompactd_max_order, 0,
+					defrag_mode ? high_wmark_pages(zone) :
 					min_wmark_pages(zone),
 					classzone_idx) == COMPACT_CONTINUE)
 			return true;
@@ -2808,6 +2833,7 @@ static void kcompactd_do_work(pg_data_t *pgdat)
 		.mode = MIGRATE_SYNC_LIGHT,
 		.ignore_skip_hint = false,
 		.gfp_mask = GFP_KERNEL,
+		.alloc_flags = defrag_mode ? ALLOC_WMARK_HIGH : ALLOC_WMARK_MIN,
 	};
 	trace_mm_compaction_kcompactd_wake(pgdat->node_id, cc.order,
 							cc.classzone_idx);
@@ -2823,7 +2849,16 @@ static void kcompactd_do_work(pg_data_t *pgdat)
 		if (compaction_deferred(zone, cc.order))
 			continue;
 
-		if (compaction_suitable(zone, cc.order, 0,
+		if (defrag_mode &&
+		    __zone_watermark_ok(zone, cc.order,
+					high_wmark_pages(zone), zoneid,
+					ALLOC_WMARK_HIGH,
+					zone_page_state(zone,
+							NR_FREE_PAGES_BLOCKS)))
+			continue;
+
+		if (compaction_suitable(zone, cc.order, cc.alloc_flags,
+					defrag_mode ? high_wmark_pages(zone) :
 					min_wmark_pages(zone),
 					zoneid) != COMPACT_CONTINUE)
 			continue;

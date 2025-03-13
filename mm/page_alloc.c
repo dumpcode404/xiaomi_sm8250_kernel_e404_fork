@@ -980,6 +980,11 @@ continue_merging:
 		} else {
 			list_del(&buddy->lru);
 			zone->free_area[order].nr_free--;
+			if (order >= pageblock_order &&
+			    !is_migrate_isolate(migratetype))
+				__mod_zone_page_state(zone,
+						NR_FREE_PAGES_BLOCKS,
+						-(1 << order));
 			rmv_page_order(buddy);
 		}
 		combined_pfn = buddy_pfn & pfn;
@@ -1040,6 +1045,8 @@ done_merging:
 	list_add(&page->lru, &zone->free_area[order].free_list[migratetype]);
 out:
 	zone->free_area[order].nr_free++;
+	if (order >= pageblock_order && !is_migrate_isolate(migratetype))
+		__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS, 1 << order);
 }
 
 /*
@@ -1997,6 +2004,10 @@ static inline void expand(struct zone *zone, struct page *page,
 
 		list_add(&page[size].lru, &area->free_list[migratetype]);
 		area->nr_free++;
+		if (high >= pageblock_order &&
+		    !is_migrate_isolate(migratetype))
+			__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS,
+						1 << high);
 		set_page_order(&page[size], high);
 	}
 }
@@ -2141,6 +2152,10 @@ struct page *__rmqueue_smallest(struct zone *zone, unsigned int order,
 		list_del(&page->lru);
 		rmv_page_order(page);
 		area->nr_free--;
+		if (current_order >= pageblock_order &&
+		    !is_migrate_isolate(migratetype))
+			__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS,
+						-(1 << current_order));
 		expand(zone, page, order, current_order, area, migratetype);
 		set_pcppage_migratetype(page, migratetype);
 		return page;
@@ -2230,6 +2245,17 @@ static int move_freepages(struct zone *zone,
 		}
 
 		order = page_order(page);
+		if (order >= pageblock_order &&
+		    is_migrate_isolate(get_pageblock_migratetype(page)) !=
+		    is_migrate_isolate(migratetype)) {
+			int nr_pages = 1 << order;
+
+			if (!is_migrate_isolate(
+					get_pageblock_migratetype(page)))
+				nr_pages = -nr_pages;
+			__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS,
+					      nr_pages);
+		}
 		list_move(&page->lru,
 			  &zone->free_area[order].free_list[migratetype]);
 		page += 1 << order;
@@ -2453,6 +2479,15 @@ static void steal_suitable_fallback(struct zone *zone, struct page *page,
 
 single_page:
 	area = &zone->free_area[current_order];
+	if (current_order >= pageblock_order &&
+	    is_migrate_isolate(get_pageblock_migratetype(page)) !=
+	    is_migrate_isolate(start_type)) {
+		int nr_pages = 1 << current_order;
+
+		if (!is_migrate_isolate(get_pageblock_migratetype(page)))
+			nr_pages = -nr_pages;
+		__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS, nr_pages);
+	}
 	list_move(&page->lru, &area->free_list[start_type]);
 }
 
@@ -3221,6 +3256,9 @@ int __isolate_free_page(struct page *page, unsigned int order)
 	/* Remove page from free list */
 	list_del(&page->lru);
 	zone->free_area[order].nr_free--;
+	if (order >= pageblock_order && !is_migrate_isolate(mt))
+		__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS,
+					-(1 << order));
 	rmv_page_order(page);
 
 	/*
@@ -8770,6 +8808,10 @@ __offline_isolated_pages(unsigned long start_pfn, unsigned long end_pfn)
 		list_del(&page->lru);
 		rmv_page_order(page);
 		zone->free_area[order].nr_free--;
+		if (order >= pageblock_order &&
+		    !is_migrate_isolate(get_pageblock_migratetype(page)))
+			__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS,
+						-(1 << order));
 		for (i = 0; i < (1 << order); i++)
 			SetPageReserved((page+i));
 		pfn += (1 << order);
