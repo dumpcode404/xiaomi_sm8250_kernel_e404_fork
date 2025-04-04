@@ -1972,10 +1972,11 @@ static int fragmentation_score_node(pg_data_t *pgdat)
 
 static int fragmentation_score_wmark(pg_data_t *pgdat, bool low)
 {
-	int wmark_low;
+	int wmark_low, leeway;
 
 	wmark_low = 100 - sysctl_compaction_proactiveness;
-	return low ? wmark_low : min(wmark_low + 10, 100);
+	leeway = min(10, wmark_low / 2);
+	return low ? wmark_low : min(wmark_low + leeway, 100);
 }
 
 static bool should_proactive_compact_node(pg_data_t *pgdat)
