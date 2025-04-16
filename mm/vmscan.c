@@ -6874,6 +6874,9 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
 	 * meet watermarks.
 	 */
 	for (i = 0; i <= classzone_idx; i++) {
+		enum zone_stat_item item;
+		unsigned long free_pages;
+
 		zone = pgdat->node_zones + i;
 
 		if (!managed_zone(zone))
@@ -6885,16 +6888,30 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
 		 * In defrag_mode, watermarks must be met in whole
 		 * blocks to avoid polluting allocator fallbacks.
 		 */
-		if (defrag_mode) {
-			if (__zone_watermark_ok(zone, order, mark,
-						classzone_idx, 0,
-						zone_page_state(zone,
-						NR_FREE_PAGES_BLOCKS)))
-				return true;
-		} else if (zone_watermark_ok_safe(zone, order, mark,
-						   classzone_idx)) {
+		if (defrag_mode)
+			item = NR_FREE_PAGES_BLOCKS;
+		else
+			item = NR_FREE_PAGES;
+
+		/*
+		 * When there is a high number of CPUs in the system,
+		 * the cumulative error from the vmstat per-cpu cache
+		 * can blur the line between the watermarks. In that
+		 * case, be safe and get an accurate snapshot.
+		 *
+		 * TODO: NR_FREE_PAGES_BLOCKS moves in steps of
+		 * pageblock_nr_pages, while the vmstat pcp threshold
+		 * is limited to 125. On many configurations that
+		 * counter won't actually be per-cpu cached. But keep
+		 * things simple for now; revisit when somebody cares.
+		 */
+		free_pages = zone_page_state(zone, item);
+		if (zone->percpu_drift_mark && free_pages < zone->percpu_drift_mark)
+			free_pages = zone_page_state_snapshot(zone, item);
+
+		if (__zone_watermark_ok(zone, order, mark, classzone_idx,
+					0, free_pages))
 			return true;
-		}
 	}
 
 	/*
