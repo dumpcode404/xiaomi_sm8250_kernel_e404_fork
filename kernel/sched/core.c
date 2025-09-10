@@ -1985,12 +1985,12 @@ struct set_affinity_pending {
 static struct rq *move_affinity_task(struct rq *rq, struct rq_flags *rf,
 				     struct task_struct *p, int cpu)
 {
+	update_rq_clock(rq);
 	if (!is_cpu_allowed(p, cpu))
 		cpu = select_fallback_rq(rq->cpu, p);
 	if (cpu == rq->cpu)
 		return rq;
 
-	update_rq_clock(rq);
 	return move_queued_task(rq, rf, p, cpu);
 }
 
@@ -2224,20 +2224,16 @@ __do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask,
 	 */
 	if (flags & SCA_MIGRATE_DISABLE)
 		WARN_ON_ONCE(!p->on_cpu);
-	else
+	else {
 		lockdep_assert_held(&p->pi_lock);
+		lockdep_assert_held(&rq->lock);
+	}
 
 	queued = task_on_rq_queued(p);
 	running = task_current(rq, p);
 
-	if (queued) {
-		/*
-		 * Because __kthread_bind() calls this on blocked tasks without
-		 * holding rq->lock.
-		 */
-		lockdep_assert_held(&rq->lock);
+	if (queued)
 		dequeue_task(rq, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK);
-	}
 	if (running)
 		put_prev_task(rq, p);
 
@@ -2249,9 +2245,19 @@ __do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask,
 		set_next_task(rq, p);
 }
 
-void do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask)
+void do_set_cpus_allowed_locked(struct task_struct *p, const struct cpumask *new_mask)
 {
 	__do_set_cpus_allowed(p, new_mask, 0);
+}
+
+void do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask)
+{
+	struct rq_flags rf;
+	struct rq *rq = __task_rq_lock(p, &rf);
+
+	update_rq_clock(rq);
+	do_set_cpus_allowed_locked(p, new_mask);
+	__task_rq_unlock(rq, &rf);
 }
 
 /*
@@ -2774,7 +2780,7 @@ void sched_migrate_to_cpumask_end(const struct cpumask *old_mask,
 
 		raw_spin_lock(&rq->lock);
 		update_rq_clock(rq);
-		do_set_cpus_allowed(p, old_mask);
+		do_set_cpus_allowed_locked(p, old_mask);
 		raw_spin_unlock(&rq->lock);
 	}
 	raw_spin_unlock_irq(&p->pi_lock);
@@ -2983,7 +2989,7 @@ static int select_fallback_rq(int cpu, struct task_struct *p)
 			}
 			/* Fall-through */
 		case possible:
-			do_set_cpus_allowed(p, cpu_possible_mask);
+			do_set_cpus_allowed_locked(p, cpu_possible_mask);
 			state = fail;
 			break;
 
@@ -3035,8 +3041,15 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
 	 * [ this allows ->select_task() to simply return task_cpu(p) and
 	 *   not worry about this generic constraint ]
 	 */
-	if (unlikely(!is_cpu_allowed(p, cpu)))
+	if (unlikely(!is_cpu_allowed(p, cpu))) {
+		struct rq_flags rf;
+		struct rq *rq = __task_rq_lock(p, &rf);
+
+		/* Fallback can replace the affinity mask. */
+		update_rq_clock(rq);
 		cpu = select_fallback_rq(task_cpu(p), p);
+		__task_rq_unlock(rq, &rf);
+	}
 
 	return cpu;
 }
