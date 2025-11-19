@@ -567,6 +567,13 @@ static ssize_t writeback_limit_store(struct device *dev,
 	if (kstrtoull(buf, 10, &val))
 		return ret;
 
+	/*
+	 * bd_wb_limit is accounted in 4K units, while a writeback subtracts
+	 * PAGE_SIZE / 4096 units. Round down so a single writeback cannot
+	 * underflow the unsigned counter on kernels with larger pages.
+	 */
+	val = rounddown(val, PAGE_SIZE / 4096);
+
 	down_read(&zram->init_lock);
 	spin_lock(&zram->wb_limit_lock);
 	zram->bd_wb_limit = val;
