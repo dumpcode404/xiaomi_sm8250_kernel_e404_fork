@@ -1865,13 +1865,15 @@ static int zram_read_page(struct zram *zram, struct folio *folio, u32 index,
 		ret = zram_read_from_zspool(zram, folio, index);
 		zram_slot_unlock(zram, index);
 	} else {
+		unsigned long blk_idx = zram->table[index].blk_idx;
+
 		/*
 		 * The slot should be unlocked before reading from the backing
 		 * device.
 		 */
 		zram_slot_unlock(zram, index);
 
-		ret = read_from_bdev(zram, folio_page(folio, 0), zram->table[index].blk_idx,
+		ret = read_from_bdev(zram, folio_page(folio, 0), blk_idx,
 				     parent);
 	}
 
