@@ -2113,6 +2113,30 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 #define RECOMPRESS_IDLE		(1 << 0)
 #define RECOMPRESS_HUGE		(1 << 1)
 
+static bool highest_priority_algorithm(struct zram *zram, u32 prio)
+{
+	u32 p;
+
+	for (p = prio + 1; p < ZRAM_MAX_COMPS; p++) {
+		if (zram->comp_algs[p])
+			return false;
+	}
+
+	return true;
+}
+
+static bool zram_has_secondary_comp(struct zram *zram)
+{
+	u32 prio;
+
+	for (prio = ZRAM_SECONDARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {
+		if (zram->comps[prio])
+			return true;
+	}
+
+	return false;
+}
+
 static int scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio_max,
 				     struct zram_pp_ctl *ctl)
 {
@@ -2259,12 +2283,11 @@ static int recompress_slot(struct zram *zram, u32 index, struct folio *folio,
 		 * Secondary algorithms failed to re-compress the page
 		 * in a way that would save memory.
 		 *
-		 * Mark the object incompressible if the max-priority
-		 * algorithm couldn't re-compress it.
+		 * Mark the object incompressible if the max-priority (the
+		 * last configured one) algorithm couldn't re-compress it.
 		 */
-		if (prio < zram->num_active_comps)
-			return 0;
-		zram_set_flag(zram, index, ZRAM_INCOMPRESSIBLE);
+		if (highest_priority_algorithm(zram, prio))
+			zram_set_flag(zram, index, ZRAM_INCOMPRESSIBLE);
 		return 0;
 	}
 
@@ -2405,12 +2428,6 @@ static ssize_t recompress_store(struct device *dev,
 		prio_max = min((u32)prio + 1, ZRAM_MAX_COMPS);
 
 	if (!zram->comps[prio]) {
-		ret = -EINVAL;
-		goto release_init_lock;
-	}
-
-	prio_max = min(prio_max, (u32)zram->num_active_comps);
-	if (prio >= prio_max) {
 		ret = -EINVAL;
 		goto release_init_lock;
 	}
@@ -2626,7 +2643,6 @@ static void zram_destroy_comps(struct zram *zram)
 		if (!comp)
 			continue;
 		zcomp_destroy(comp);
-		zram->num_active_comps--;
 	}
 
 	for (prio = ZRAM_PRIMARY_COMP; prio < ZRAM_MAX_COMPS; prio++)
@@ -2686,7 +2702,7 @@ static void zram_auto_recomp_work(struct work_struct *work)
 		goto resched;
 	}
 
-	if (zram->num_active_comps <= ZRAM_SECONDARY_COMP) {
+	if (!zram_has_secondary_comp(zram)) {
 		up_read(&zram->init_lock);
 		goto resched;
 	}
@@ -2735,7 +2751,7 @@ next_unlock:
 			/* Keep slot locked across recompress_slot per contract. */
 			err = recompress_slot(zram, index, folio, &nr, 0,
 					      ZRAM_SECONDARY_COMP,
-					      (u32)zram->num_active_comps);
+					      ZRAM_MAX_COMPS);
 			zram_slot_unlock(zram, index);
 			if (!err)
 				recomped++;
@@ -2892,7 +2908,6 @@ static ssize_t disksize_store(struct device *dev,
 		}
 
 		zram->comps[prio] = comp;
-		zram->num_active_comps++;
 	}
 	zram->disksize = disksize;
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
