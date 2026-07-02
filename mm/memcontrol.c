@@ -5621,7 +5621,8 @@ static ssize_t memory_high_write(struct kernfs_open_file *of,
 	memcg->high = high;
 
 	nr_pages = page_counter_read(&memcg->memory);
-	if (nr_pages > high)
+	/* cgroup_rmdir() waits for us with cgroup_mutex held. */
+	if (nr_pages > high && !memcg_is_dying(memcg))
 		try_to_free_mem_cgroup_pages(memcg, nr_pages - high,
 					     GFP_KERNEL,
 					     MEMCG_RECLAIM_MAY_SWAP, NULL);
