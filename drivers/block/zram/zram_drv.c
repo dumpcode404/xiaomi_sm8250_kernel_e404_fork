@@ -1378,8 +1378,16 @@ static int comp_params_store(struct zram *zram, u32 prio, s32 level,
 						 &sz,
 						 INT_MAX,
 						 READING_POLICY);
-		if (ret)
+		if (ret) {
+			pr_err("failed to load dictionary %s (err=%d)\n",
+			       dict_path, ret);
 			return ret;
+		}
+		if (sz == 0) {
+			pr_err("failed to load dictionary %s (empty file)\n",
+			       dict_path);
+			return -EINVAL;
+		}
 	}
 
 	zram->params[prio].dict_sz = sz;
