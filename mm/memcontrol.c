@@ -2113,6 +2113,14 @@ static int memcg_hotplug_cpu_dead(unsigned int cpu)
 	stock = &per_cpu(memcg_stock, cpu);
 	drain_stock(stock);
 
+	/*
+	 * A drain work queued before the CPU went away is executed by an
+	 * unbound worker on some other CPU and clears that CPU's flag, so
+	 * clear the flag here to make this stock drainable again once the
+	 * CPU comes back online.
+	 */
+	clear_bit(FLUSHING_CACHED_CHARGE, &stock->flags);
+
 	for_each_mem_cgroup(memcg) {
 		int i;
 
