@@ -355,7 +355,20 @@ static bool pd_disable_cp_by_jeita_status(struct usbpd_pm *pdpm)
 /* get bq27z561 fastcharge mode to enable or disabled */
 static bool pd_get_bms_digest_verified(struct usbpd_pm *pdpm)
 {
-		return true;
+	union power_supply_propval pval;
+	int rc;
+
+	if (!pdpm->bms_psy)
+		return false;
+
+	rc = power_supply_get_property(pdpm->bms_psy,
+				POWER_SUPPLY_PROP_AUTHENTIC, &pval);
+	if (rc < 0) {
+		pr_info("Couldn't read battery authentication: %d\n", rc);
+		return false;
+	}
+
+	return true;
 }
 
 /* get bq27z561 chip ok*/
@@ -1510,19 +1523,7 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 		break;
 
 	case PD_PM_STATE_FC2_EXIT:
-		/* select default 5V*/
-		usbpd_select_pdo(pdpm->pd, 1, 0, 0);
-		pdpm->no_need_en_slave_bq = false;
-		pdpm->master_ibus_below_critical_low_count = 0;
-		pdpm->chip_ok_count = 0;
-
-		if (pdpm->fcc_votable) {
-			vote(pdpm->fcc_votable, BQ_TAPER_FCC_VOTER,
-					false, 0);
-			vote(pdpm->fcc_votable, BQ_TAPER_CELL_HGIH_FCC_VOTER,
-					false, 0);
-		}
-
+		/* Stop both pumps before requesting the fallback PDO. */
 #if defined(CONFIG_CHARGER_LN8000)
 		if (pm_config.cp_sec_enable && pdpm->cp_sec.charge_enabled) {
 			usbpd_pm_enable_cp_sec(pdpm, false);
@@ -1544,12 +1545,27 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 			usbpd_pm_check_cp_sec_enabled(pdpm);
 		}
 #endif
+		msleep(5);
+
+		/* select default 5V*/
+		usbpd_select_pdo(pdpm->pd, 1, 0, 0);
+		pdpm->no_need_en_slave_bq = false;
+		pdpm->master_ibus_below_critical_low_count = 0;
+		pdpm->chip_ok_count = 0;
+
+		if (pdpm->fcc_votable) {
+			vote(pdpm->fcc_votable, BQ_TAPER_FCC_VOTER,
+					false, 0);
+			vote(pdpm->fcc_votable, BQ_TAPER_CELL_HGIH_FCC_VOTER,
+					false, 0);
+		}
 
 		if (stop_sw && pdpm->sw.charge_enabled)
 			usbpd_pm_enable_sw(pdpm, false);
 		else if (!stop_sw && !pdpm->sw.charge_enabled)
 			usbpd_pm_enable_sw(pdpm, true);
 
+		msleep(50);
 		usbpd_pm_check_sw_enabled(pdpm);
 
 		if (recover)
