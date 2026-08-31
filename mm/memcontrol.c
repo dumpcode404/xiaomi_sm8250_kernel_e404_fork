@@ -2210,10 +2210,12 @@ static int try_charge(struct mem_cgroup *memcg, gfp_t gfp_mask,
 {
 	unsigned int batch = max(MEMCG_CHARGE_BATCH, nr_pages);
 	int nr_retries = MEM_CGROUP_RECLAIM_RETRIES;
+	int ret = 0;
 	struct mem_cgroup *mem_over_limit;
 	struct page_counter *counter;
 	unsigned long nr_reclaimed;
 	unsigned int reclaim_options;
+	bool raised_max_event = false;
 	bool drained = false;
 	bool oomed = false;
 	enum oom_status oom_status;
@@ -2287,6 +2289,7 @@ retry:
 		goto nomem;
 
 	memcg_memory_event(mem_over_limit, MEMCG_MAX);
+	raised_max_event = true;
 
 	psi_memstall_enter(&pflags);
 	nr_reclaimed = try_to_free_mem_cgroup_pages(mem_over_limit, nr_pages,
@@ -2355,8 +2358,10 @@ retry:
 		goto nomem;
 	}
 nomem:
-	if (!(gfp_mask & __GFP_NOFAIL))
-		return -ENOMEM;
+	if (!(gfp_mask & __GFP_NOFAIL)) {
+		ret = -ENOMEM;
+		goto out;
+	}
 force:
 	/*
 	 * The allocation either can't fail or will lead to more memory
@@ -2367,8 +2372,15 @@ force:
 	if (do_memsw_account())
 		page_counter_charge(&memcg->memsw, nr_pages);
 	css_get_many(&memcg->css, nr_pages);
+out:
+	/*
+	 * Don't forget to raise a MEMCG_MAX event for forced or rejected
+	 * requests.
+	 */
+	if (!raised_max_event)
+		memcg_memory_event(mem_over_limit, MEMCG_MAX);
 
-	return 0;
+	return ret;
 
 done_restock:
 	css_get_many(&memcg->css, batch);
