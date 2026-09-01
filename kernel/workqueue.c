@@ -232,6 +232,7 @@ struct pool_workqueue {
 	int			work_color;	/* L: current color */
 	int			flush_color;	/* L: flushing color */
 	int			refcnt;		/* L: reference count */
+	int			total_in_flight; /* L: sum of nr_in_flight[] */
 	int			nr_in_flight[WORK_NR_COLORS];
 						/* L: nr of in_flight works */
 	int			nr_active;	/* L: nr of active works */
@@ -1404,6 +1405,22 @@ static void pwq_activate_first_delayed(struct pool_workqueue *pwq)
 }
 
 /**
+ * pwq_inc_nr_in_flight - increment pwq's nr_in_flight
+ * @pwq: pwq of interest
+ * @work_color: color of the work item being queued
+ *
+ * A work item or a barrier with @work_color is being queued to @pwq.
+ *
+ * CONTEXT:
+ * spin_lock(pool->lock).
+ */
+static void pwq_inc_nr_in_flight(struct pool_workqueue *pwq, int work_color)
+{
+	pwq->nr_in_flight[work_color]++;
+	pwq->total_in_flight++;
+}
+
+/**
  * pwq_dec_nr_in_flight - decrement pwq's nr_in_flight
  * @pwq: pwq of interest
  * @color: color of work which left the queue
@@ -1421,6 +1438,7 @@ static void pwq_dec_nr_in_flight(struct pool_workqueue *pwq, int color)
 		goto out_put;
 
 	pwq->nr_in_flight[color]--;
+	pwq->total_in_flight--;
 
 	pwq->nr_active--;
 	if (!list_empty(&pwq->delayed_works)) {
@@ -1736,7 +1754,7 @@ retry:
 		return;
 	}
 
-	pwq->nr_in_flight[pwq->work_color]++;
+	pwq_inc_nr_in_flight(pwq, pwq->work_color);
 	work_flags = work_color_to_flags(pwq->work_color);
 
 	if (likely(pwq->nr_active < pwq->max_active)) {
