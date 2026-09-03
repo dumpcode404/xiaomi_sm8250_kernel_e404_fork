@@ -174,6 +174,7 @@ static void panic_on_rcu_stall(unsigned long *gsp, unsigned long gp_seq)
 		pr_err("INFO: Stall ended before panic check.\n");
 		return;
 	}
+
 	if (++cpu_stall < sysctl_max_rcu_stall_to_panic)
 		return;
 
@@ -748,7 +749,7 @@ static void print_cpu_stall(unsigned long gp_seq, unsigned long gps)
 			   jiffies + 3 * rcu_jiffies_till_stall_check() + 3);
 	raw_spin_unlock_irqrestore_rcu_node(rnp, flags);
 
-	panic_on_rcu_stall(NULL, 0);
+	panic_on_rcu_stall(&rcu_state.gp_seq, gp_seq);
 
 	/*
 	 * Attempt to revive the RCU machinery by forcing a context switch.
