@@ -2337,6 +2337,7 @@ static void send_mayday(struct work_struct *work)
 		list_add_tail(&pwq->mayday_node, &wq->maydays);
 		wake_up_process(wq->rescuer->task);
 		pwq->stats[PWQ_STAT_MAYDAY]++;
+		trace_workqueue_mayday(pwq);
 	}
 }
 
@@ -2839,6 +2840,7 @@ repeat:
 					pool->last_progress_ts = jiffies;
 				move_linked_works(work, scheduled, &n);
 				pwq->stats[PWQ_STAT_RESCUED]++;
+				trace_workqueue_rescued(pwq, work, work->func);
 			}
 			first = false;
 		}
