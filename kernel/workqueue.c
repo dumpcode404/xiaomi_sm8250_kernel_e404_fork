@@ -1361,6 +1361,13 @@ static void put_pwq(struct pool_workqueue *pwq)
 		return;
 	if (WARN_ON_ONCE(!(pwq->wq->flags & WQ_UNBOUND)))
 		return;
+
+	/*
+	 * system_wq is only created in workqueue_init_early(). Getting
+	 * here before that means an early workqueue allocation failed,
+	 * which is fatal anyway.
+	 */
+	BUG_ON(!system_wq);
 	/*
 	 * @pwq can't be released under pool->lock, bounce to
 	 * pwq_unbound_release_workfn().  This never recurses on the same
