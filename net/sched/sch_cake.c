@@ -63,6 +63,7 @@
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/reciprocal_div.h>
+#include <linux/u64_stats_sync.h>
 #include <net/netlink.h>
 #include <linux/if_vlan.h>
 #include <net/pkt_sched.h>
@@ -224,8 +225,10 @@ struct cake_sched_data {
 	u64		target;
 
 	/* resource tracking */
-	u32		buffer_used;
-	u32		buffer_max_used;
+	u64		buffer_used;
+
+	struct u64_stats_sync buffer_max_used_sync;
+	u64_stats_t	buffer_max_used;
 	u32		buffer_limit;
 	u32		buffer_config_limit;
 
@@ -1737,7 +1740,8 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 			sch->qstats.drops++;
 			ack_pkt_len = qdisc_pkt_len(ack);
 			b->bytes += ack_pkt_len;
-			q->buffer_used += skb->truesize - ack->truesize;
+			q->buffer_used += skb->truesize;
+			q->buffer_used -= ack->truesize;
 			if (q->rate_flags & CAKE_FLAG_INGRESS)
 				cake_advance_shaper(q, b, ack, now, true);
 
@@ -1835,8 +1839,11 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 		b->bulk_flow_count++;
 	}
 
-	if (q->buffer_used > q->buffer_max_used)
-		q->buffer_max_used = q->buffer_used;
+	if (q->buffer_used > u64_stats_read(&q->buffer_max_used)) {
+		u64_stats_update_begin(&q->buffer_max_used_sync);
+		u64_stats_set(&q->buffer_max_used, q->buffer_used);
+		u64_stats_update_end(&q->buffer_max_used_sync);
+	}
 
 	if (q->buffer_used <= q->buffer_limit)
 		return NET_XMIT_SUCCESS;
@@ -2659,6 +2666,7 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
 	q->cur_flow  = 0;
 
 	qdisc_watchdog_init(&q->watchdog, sch);
+	u64_stats_init(&q->buffer_max_used_sync);
 
 	if (opt) {
 		err = cake_change(sch, opt, extack);
@@ -2786,6 +2794,8 @@ static int cake_dump_stats(struct Qdisc *sch, struct gnet_dump *d)
 	struct nlattr *stats = nla_nest_start(d->skb, TCA_STATS_APP);
 	struct cake_sched_data *q = qdisc_priv(sch);
 	struct nlattr *tstats, *ts;
+	u64 buffer_max_used;
+	unsigned int start;
 	int i;
 
 	if (!stats)
@@ -2801,9 +2811,14 @@ static int cake_dump_stats(struct Qdisc *sch, struct gnet_dump *d)
 			goto nla_put_failure;			       \
 	} while (0)
 
+	do {
+		start = u64_stats_fetch_begin(&q->buffer_max_used_sync);
+		buffer_max_used = u64_stats_read(&q->buffer_max_used);
+	} while (u64_stats_fetch_retry(&q->buffer_max_used_sync, start));
+
 	PUT_STAT_U64(CAPACITY_ESTIMATE64, q->avg_peak_bandwidth);
 	PUT_STAT_U32(MEMORY_LIMIT, q->buffer_limit);
-	PUT_STAT_U32(MEMORY_USED, q->buffer_max_used);
+	PUT_STAT_U32(MEMORY_USED, min_t(u64, buffer_max_used, U32_MAX));
 	PUT_STAT_U32(AVG_NETOFF, ((q->avg_netoff + 0x8000) >> 16));
 	PUT_STAT_U32(MAX_NETLEN, q->max_netlen);
 	PUT_STAT_U32(MAX_ADJLEN, q->max_adjlen);
