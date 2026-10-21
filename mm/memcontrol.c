@@ -2009,15 +2009,17 @@ static bool consume_stock(struct mem_cgroup *memcg, unsigned int nr_pages)
 static void drain_stock(struct memcg_stock_pcp *stock)
 {
 	struct mem_cgroup *old = stock->cached;
+	unsigned int nr_pages = stock->nr_pages;
 
-	if (stock->nr_pages) {
-		page_counter_uncharge(&old->memory, stock->nr_pages);
+	if (nr_pages) {
+		page_counter_uncharge(&old->memory, nr_pages);
 		if (do_memsw_account())
-			page_counter_uncharge(&old->memsw, stock->nr_pages);
-		css_put_many(&old->css, stock->nr_pages);
+			page_counter_uncharge(&old->memsw, nr_pages);
 		stock->nr_pages = 0;
 	}
-	stock->cached = NULL;
+	WRITE_ONCE(stock->cached, NULL);
+	if (nr_pages)
+		css_put_many(&old->css, nr_pages);
 }
 
 static void drain_local_stock(struct work_struct *dummy)
