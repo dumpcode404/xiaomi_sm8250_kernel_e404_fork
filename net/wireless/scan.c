@@ -1384,6 +1384,12 @@ cfg80211_inform_single_bss_data(struct wiphy *wiphy,
 					       &res->pub)) {
 			if (__cfg80211_unlink_bss(rdev, res))
 				rdev->bss_generation++;
+<<<<<<< HEAD
+=======
+				bss_ref_put(rdev, res);
+				res = NULL;
+			}
+>>>>>>> 79b24aa3d9da (wifi: cfg80211: release rejected nontransmitted BSS reference)
 		}
 	}
 
