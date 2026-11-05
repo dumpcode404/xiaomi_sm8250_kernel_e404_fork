@@ -2545,13 +2545,19 @@ static int cpufreq_boost_set_sw(int state)
 	return ret;
 }
 
+static DEFINE_MUTEX(cpufreq_boost_mutex);
+
 int cpufreq_boost_trigger_state(int state)
 {
 	unsigned long flags;
 	int ret = 0;
 
-	if (cpufreq_driver->boost_enabled == state)
-		return 0;
+	mutex_lock(&cpufreq_boost_mutex);
+
+	/*
+	 * Don't compare 'cpufreq_driver->boost_enabled' with 'state' here to
+	 * make sure all policies are in sync with global boost flag.
+	 */
 
 	write_lock_irqsave(&cpufreq_driver_lock, flags);
 	cpufreq_driver->boost_enabled = state;
@@ -2566,6 +2572,8 @@ int cpufreq_boost_trigger_state(int state)
 		pr_err("%s: Cannot %s BOOST\n",
 		       __func__, state ? "enable" : "disable");
 	}
+
+	mutex_unlock(&cpufreq_boost_mutex);
 
 	return ret;
 }
