@@ -525,7 +525,9 @@ static unsigned int __resolve_freq(struct cpufreq_policy *policy,
 	idx = cpufreq_frequency_table_target(policy, target_freq, relation);
 	if (idx_p)
 		*idx_p = idx;
-	return policy->freq_table[idx].frequency;
+	policy->cached_resolved_idx = idx;
+	policy->cached_target_freq = policy->freq_table[idx].frequency;
+	return policy->cached_target_freq;
 }
 
 /**
