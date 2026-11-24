@@ -5422,9 +5422,16 @@ int workqueue_online_cpu(unsigned int cpu)
 		mutex_unlock(&wq_pool_attach_mutex);
 	}
 
-	/* update NUMA affinity of unbound workqueues */
-	list_for_each_entry(wq, &workqueues, list)
-		wq_update_unbound_numa(wq, cpu, true);
+	/*
+	 * Before NUMA topology is initialized, wq_numa_enabled is
+	 * false and unbound pwq mappings cover all possible CPUs, so
+	 * CPU onlining does not require updating pwq mappings.
+	 */
+	if (wq_numa_enabled) {
+		/* update NUMA affinity of unbound workqueues */
+		list_for_each_entry(wq, &workqueues, list)
+			wq_update_unbound_numa(wq, cpu, true);
+	}
 
 	mutex_unlock(&wq_pool_mutex);
 	return 0;
