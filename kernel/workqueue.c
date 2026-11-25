@@ -1554,6 +1554,8 @@ static int try_to_grab_pending(struct work_struct *work, bool is_dwork,
 	 */
 	pwq = get_work_pwq(work);
 	if (pwq && pwq->pool == pool) {
+		struct worker_pool *offq_pool = pool;
+
 		debug_work_deactivate(work);
 
 		/*
@@ -1569,8 +1571,20 @@ static int try_to_grab_pending(struct work_struct *work, bool is_dwork,
 		list_del_init(&work->entry);
 		pwq_dec_nr_in_flight(pwq, get_work_color(work));
 
-		/* work->data points to pwq iff queued, point to pool */
-		set_work_pool_and_keep_pending(work, pool->id);
+		/*
+		 * work->data points to pwq iff queued, point to pool.
+		 *
+		 * For ordered workqueues, __queue_work() may skip last_pool
+		 * redirection so @pwq may be plugged while @work is still
+		 * executing on the oldest pwq after a cpumask update. Only the
+		 * oldest pwq is unplugged and can be executing @work, so record
+		 * its pool instead.
+		 */
+		if (unlikely(pwq->wq->flags & __WQ_ORDERED))
+			offq_pool = list_entry_rcu(pwq->wq->pwqs.next,
+					   struct pool_workqueue,
+					   pwqs_node)->pool;
+		set_work_pool_and_keep_pending(work, offq_pool->id);
 
 		spin_unlock(&pool->lock);
 		return 1;
