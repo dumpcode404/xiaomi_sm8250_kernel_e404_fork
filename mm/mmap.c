@@ -2681,7 +2681,7 @@ static void unmap_region(struct mm_struct *mm, struct maple_tree *mt,
 	} while ((cur_vma = mas_find(&mas, tree_end - 1)) != NULL);
 	free_pgtables(&tlb, mt, vma, prev ? prev->vm_end : FIRST_USER_ADDRESS,
 		      next ? next->vm_start : USER_PGTABLES_CEILING,
-		      tree_start, tree_end);
+		      tree_start, tree_end, mm_wr_locked);
 	tlb_finish_mmu(&tlb, start, end);
 }
 
@@ -3440,7 +3440,7 @@ void exit_mmap(struct mm_struct *mm)
 	mt_clear_in_rcu(&mm->mm_mt);
 	free_pgtables(&tlb, &mm->mm_mt, vma, FIRST_USER_ADDRESS,
 		      USER_PGTABLES_CEILING, vma->vm_end,
-		      USER_PGTABLES_CEILING);
+		      USER_PGTABLES_CEILING, true);
 	tlb_finish_mmu(&tlb, 0, -1);
 
 	/*
