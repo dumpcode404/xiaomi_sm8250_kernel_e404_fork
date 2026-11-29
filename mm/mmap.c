@@ -1762,9 +1762,9 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 		goto expanded;
 	}
 
+cannot_expand:
 	mas.index = addr;
 	mas.last = end - 1;
-cannot_expand:
 	/*
 	 * Determine the object being mapped and call the appropriate
 	 * specific mapper. the address has already been validated, but
@@ -2969,10 +2969,21 @@ int do_mas_munmap(struct ma_state *mas, struct mm_struct *mm,
 	 /* arch_unmap() might do unmaps itself.  */
 	arch_unmap(mm, NULL, start, end);
 
-	/* Find the first overlapping VMA */
-	vma = mas_find(mas, end - 1);
-	if (!vma)
-		return 0;
+	/* Keep the cursor in the gap if there is no overlap. */
+	mas_set(mas, start);
+	vma = mas_walk(mas);
+	if (!vma) {
+		struct ma_state lookup = *mas;
+
+		if (mas->last >= end - 1)
+			return 0;
+
+		vma = mas_next(&lookup, end - 1);
+		if (!vma)
+			return 0;
+
+		*mas = lookup;
+	}
 
 	return do_mas_align_munmap(mas, vma, mm, start, end, uf, downgrade);
 }
