@@ -596,6 +596,7 @@ inline int vma_expand(struct ma_state *mas, struct vm_area_struct *vma,
 	struct anon_vma *anon_vma = vma->anon_vma;
 	struct file *file = vma->vm_file;
 	bool remove_next = false;
+	struct vm_area_struct *anon_dup = NULL;
 
 	if (next && (vma != next) && (end == next->vm_end)) {
 		remove_next = true;
@@ -607,6 +608,8 @@ inline int vma_expand(struct ma_state *mas, struct vm_area_struct *vma,
 			error = anon_vma_clone(vma, next);
 			if (error)
 				return error;
+
+			anon_dup = vma;
 		}
 	}
 
@@ -683,6 +686,9 @@ inline int vma_expand(struct ma_state *mas, struct vm_area_struct *vma,
 	return 0;
 
 nomem:
+	if (anon_dup)
+		unlink_anon_vmas(anon_dup);
+
 	return -ENOMEM;
 }
 /*
@@ -698,6 +704,7 @@ int __vma_adjust(struct vm_area_struct *vma, unsigned long start,
 {
 	struct mm_struct *mm = vma->vm_mm;
 	struct vm_area_struct *next = vma->vm_next, *orig_vma = vma;
+	struct vm_area_struct *anon_dup = NULL;
 	struct address_space *mapping = NULL;
 	struct rb_root_cached *root = NULL;
 	struct anon_vma *anon_vma = NULL;
@@ -795,6 +802,8 @@ int __vma_adjust(struct vm_area_struct *vma, unsigned long start,
 			error = anon_vma_clone(importer, exporter);
 			if (error)
 				return error;
+
+			anon_dup = importer;
 		}
 	}
 again:
@@ -806,14 +815,21 @@ again:
 	 * pass of case 6 runs after the first one has been committed and
 	 * cannot be unwound, so it uses __GFP_NOFAIL.
 	 */
-	if (mas_preallocate(&mas, vma, gfp))
+	if (mas_preallocate(&mas, vma, gfp)) {
+		if (anon_dup)
+			unlink_anon_vmas(anon_dup);
 		return -ENOMEM;
+	}
 	if (insert && mas_preallocate(&mas_insert, insert, gfp)) {
+		if (anon_dup)
+			unlink_anon_vmas(anon_dup);
 		mas_destroy(&mas);
 		return -ENOMEM;
 	}
 	if (adjust_next && !remove_next &&
 	    mas_preallocate(&mas_next, next, gfp)) {
+		if (anon_dup)
+			unlink_anon_vmas(anon_dup);
 		mas_destroy(&mas);
 		if (insert)
 			mas_destroy(&mas_insert);
