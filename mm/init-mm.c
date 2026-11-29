@@ -30,7 +30,8 @@ struct mm_struct init_mm = {
 #ifdef CONFIG_MAPLE_TREE
 	.mm_mt		= {
 		.ma_lock = __SPIN_LOCK_UNLOCKED(init_mm.mm_mt.ma_lock),
-		.ma_flags = MT_FLAGS_ALLOC_RANGE | MT_FLAGS_LOCK_EXTERN,
+		.ma_flags = MT_FLAGS_ALLOC_RANGE | MT_FLAGS_LOCK_EXTERN |
+			    MT_FLAGS_USE_RCU,
 		.ma_root = NULL,
 	},
 #endif

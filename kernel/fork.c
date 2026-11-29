@@ -477,6 +477,7 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	if (retval)
 		goto out;
 
+	mt_clear_in_rcu(mas.tree);
 	mas_for_each(&old_mas, mpnt, ULONG_MAX) {
 		struct file *file;
 
@@ -573,6 +574,8 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	retval = arch_dup_mmap(oldmm, mm);
 out:
 	mas_destroy(&mas);
+	if (!retval)
+		mt_set_in_rcu(mas.tree);
 	up_write(&mm->mmap_sem);
 	flush_tlb_mm(oldmm);
 	up_write(&oldmm->mmap_sem);
@@ -989,8 +992,10 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p,
 	 * ma_lock is never taken. This keeps mas_nomem() from
 	 * unlocking/locking a lock it does not hold after GFP_NOWAIT
 	 * fails inside mas_erase() and friends.
+	 * USE_RCU: nodes are freed through RCU so lockless readers stay safe.
 	 */
-	mt_init_flags(&mm->mm_mt, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_LOCK_EXTERN);
+	mt_init_flags(&mm->mm_mt, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_LOCK_EXTERN |
+				  MT_FLAGS_USE_RCU);
 #endif
 	mm->vmacache_seqnum = 0;
 	atomic_set(&mm->mm_users, 1);
