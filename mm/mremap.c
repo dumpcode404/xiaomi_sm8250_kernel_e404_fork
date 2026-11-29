@@ -597,7 +597,7 @@ static unsigned long move_vma(struct vm_area_struct *vma,
 		VM_WARN_ON_ONCE(new_vma == vma);
 
 		/* We always clear VM_LOCKED[ONFAULT] on the old vma */
-		vma->vm_flags &= VM_LOCKED_CLEAR_MASK;
+		vma->vm_flags &= ~VM_LOCKED_MASK;
 
 		/* Because we won't unmap we don't need to touch locked_vm */
 		return new_addr;
