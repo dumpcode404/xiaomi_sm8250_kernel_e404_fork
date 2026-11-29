@@ -1304,7 +1304,7 @@ static void retract_page_tables(struct address_space *mapping, pgoff_t pgoff)
 		 */
 		if (down_write_trylock(&mm->mmap_sem)) {
 			/* trylock for the same lock inversion as above */
-			if (vma_try_start_write(vma) &&
+			if (vma_try_start_write(vma) && !vma->anon_vma &&
 			    !khugepaged_test_exit(mm)) {
 				/*
 				 * Re-check whether we have an ->anon_vma, because
