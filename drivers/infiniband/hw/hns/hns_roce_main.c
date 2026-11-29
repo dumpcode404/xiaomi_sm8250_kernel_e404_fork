@@ -483,7 +483,7 @@ static void hns_roce_disassociate_ucontext(struct ib_ucontext *ibcontext)
 		vma = vma_data->vma;
 		zap_vma_ptes(vma, vma->vm_start, PAGE_SIZE);
 
-		vma->vm_flags &= ~(VM_SHARED | VM_MAYSHARE);
+		vm_flags_clear(vma, VM_SHARED | VM_MAYSHARE);
 		vma->vm_ops = NULL;
 		list_del(&vma_data->list);
 		kfree(vma_data);

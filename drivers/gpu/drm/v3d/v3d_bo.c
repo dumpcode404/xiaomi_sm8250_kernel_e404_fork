@@ -222,8 +222,8 @@ struct reservation_object *v3d_prime_res_obj(struct drm_gem_object *obj)
 static void
 v3d_set_mmap_vma_flags(struct vm_area_struct *vma)
 {
-	vma->vm_flags &= ~VM_PFNMAP;
-	vma->vm_flags |= VM_MIXEDMAP;
+	vm_flags_clear(vma, VM_PFNMAP);
+	vm_flags_set(vma, VM_MIXEDMAP);
 	vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
 }
 

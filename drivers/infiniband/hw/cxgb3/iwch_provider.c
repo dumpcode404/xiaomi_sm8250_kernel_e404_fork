@@ -352,8 +352,8 @@ static int iwch_mmap(struct ib_ucontext *context, struct vm_area_struct *vma)
 		}
 
 		vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-		vma->vm_flags |= VM_DONTCOPY | VM_DONTEXPAND;
-		vma->vm_flags &= ~VM_MAYREAD;
+		vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND);
+		vm_flags_clear(vma, VM_MAYREAD);
 		ret = io_remap_pfn_range(vma, vma->vm_start,
 					 addr >> PAGE_SHIFT,
 				         len, vma->vm_page_prot);

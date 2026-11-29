@@ -566,8 +566,8 @@ static int orangefs_file_mmap(struct file *file, struct vm_area_struct *vma)
 		return -EINVAL;
 
 	/* set the sequential readahead hint */
-	vma->vm_flags |= VM_SEQ_READ;
-	vma->vm_flags &= ~VM_RAND_READ;
+	vm_flags_set(vma, VM_SEQ_READ);
+	vm_flags_clear(vma, VM_RAND_READ);
 
 	file_accessed(file);
 	vma->vm_ops = &orangefs_file_vm_ops;

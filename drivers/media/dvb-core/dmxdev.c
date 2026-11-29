@@ -1119,8 +1119,8 @@ static int dvb_dvr_mmap(struct file *filp, struct vm_area_struct *vma)
 		return ret;
 	}
 
-	vma->vm_flags |= VM_DONTDUMP;
-	vma->vm_flags |= VM_DONTEXPAND;
+	vm_flags_set(vma, VM_DONTDUMP);
+	vm_flags_set(vma, VM_DONTEXPAND);
 
 	mutex_unlock(&dmxdev->mutex);
 	return ret;
@@ -4752,8 +4752,8 @@ static int dvb_demux_mmap(struct file *filp, struct vm_area_struct *vma)
 		return ret;
 	}
 
-	vma->vm_flags |= VM_DONTDUMP;
-	vma->vm_flags |= VM_DONTEXPAND;
+	vm_flags_set(vma, VM_DONTDUMP);
+	vm_flags_set(vma, VM_DONTEXPAND);
 
 	mutex_unlock(&dmxdevfilter->mutex);
 	mutex_unlock(&dmxdev->mutex);

@@ -2725,7 +2725,7 @@ zoran_mmap (struct file           *file,
 	atomic_set(&map->count, 1);
 
 	vma->vm_ops = &zoran_vm_ops;
-	vma->vm_flags |= VM_DONTEXPAND;
+	vm_flags_set(vma, VM_DONTEXPAND);
 	vma->vm_private_data = map;
 
 	if (fh->map_mode == ZORAN_MAP_MODE_RAW) {

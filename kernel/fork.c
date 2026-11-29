@@ -335,7 +335,8 @@ struct vm_area_struct *vm_area_dup(struct vm_area_struct *orig)
 	struct vm_area_struct *new = kmem_cache_alloc(vm_area_cachep, GFP_KERNEL);
 
 	if (new) {
-		*new = *orig;
+		/* vm_flags is const, so a struct assignment is not allowed */
+		memcpy(new, orig, sizeof(*new));
 		INIT_LIST_HEAD(&new->anon_vma_chain);
 	}
 	return new;
@@ -536,7 +537,7 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 				goto fail_nomem_anon_vma_fork;
 		} else if (anon_vma_fork(tmp, mpnt))
 			goto fail_nomem_anon_vma_fork;
-		tmp->vm_flags &= ~VM_LOCKED_MASK;
+		vm_flags_clear(tmp, VM_LOCKED_MASK);
 
 		/*
 		 * mm_mt index/last must be set explicitly as the mas
