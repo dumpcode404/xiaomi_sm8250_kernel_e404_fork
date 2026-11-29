@@ -3207,7 +3207,7 @@ SYSCALL_DEFINE5(remap_file_pages, unsigned long, start, unsigned long, size,
 			prot, flags, pgoff, &populate, NULL);
 	fput(file);
 out:
-	up_write(&mm->mmap_sem);
+	mmap_write_unlock(mm);
 	if (populate)
 		mm_populate(ret, populate);
 	if (!IS_ERR_VALUE(ret))
@@ -3432,7 +3432,7 @@ void exit_mmap(struct mm_struct *mm)
 
 		set_bit(MMF_OOM_SKIP, &mm->flags);
 		down_write(&mm->mmap_sem);
-		up_write(&mm->mmap_sem);
+		mmap_write_unlock(mm);
 	}
 
 	mmap_write_lock(mm);

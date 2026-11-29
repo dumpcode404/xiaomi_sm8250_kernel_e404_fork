@@ -513,7 +513,7 @@ void __khugepaged_exit(struct mm_struct *mm)
 		 * under the mmap_sem.
 		 */
 		down_write(&mm->mmap_sem);
-		up_write(&mm->mmap_sem);
+		mmap_write_unlock(mm);
 	}
 }
 
@@ -1117,7 +1117,7 @@ static void collapse_huge_page(struct mm_struct *mm,
 	khugepaged_pages_collapsed++;
 	result = SCAN_SUCCEED;
 out_up_write:
-	up_write(&mm->mmap_sem);
+	mmap_write_unlock(mm);
 out_nolock:
 	trace_mm_collapse_huge_page(mm, isolated, result);
 	return;
@@ -1315,7 +1315,7 @@ static void retract_page_tables(struct address_space *mapping, pgoff_t pgoff)
 				 * mmap_sem in read mode.
 				 */
 				if (vma->anon_vma) {
-					up_write(&mm->mmap_sem);
+					mmap_write_unlock(mm);
 					continue;
 				}
 				spinlock_t *ptl = pmd_lock(mm, pmd);
@@ -1326,7 +1326,7 @@ static void retract_page_tables(struct address_space *mapping, pgoff_t pgoff)
 				tlb_remove_table_sync_one();
 				pte_free(mm, pmd_pgtable(_pmd));
 			}
-			up_write(&mm->mmap_sem);
+			mmap_write_unlock(mm);
 		}
 	}
 	i_mmap_unlock_write(mapping);

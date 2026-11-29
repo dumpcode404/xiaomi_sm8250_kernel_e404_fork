@@ -646,7 +646,7 @@ static void userfaultfd_event_wait_completion(struct userfaultfd_ctx *ctx,
 				vma->vm_userfaultfd_ctx = NULL_VM_UFFD_CTX;
 				vm_flags_clear(vma, __VM_UFFD_FLAGS);
 			}
-		up_write(&mm->mmap_sem);
+		mmap_write_unlock(mm);
 
 		userfaultfd_ctx_put(release_new_ctx);
 	}
@@ -940,7 +940,7 @@ static int userfaultfd_release(struct inode *inode, struct file *file)
 		vm_flags_reset(vma, new_flags);
 		vma->vm_userfaultfd_ctx = NULL_VM_UFFD_CTX;
 	}
-	up_write(&mm->mmap_sem);
+	mmap_write_unlock(mm);
 	mmput(mm);
 wakeup:
 	/*
@@ -1534,7 +1534,7 @@ static int userfaultfd_register(struct userfaultfd_ctx *ctx,
 		vma = mas_next(&mas, end - 1);
 	} while (vma);
 out_unlock:
-	up_write(&mm->mmap_sem);
+	mmap_write_unlock(mm);
 	mmput(mm);
 	if (!ret) {
 		__u64 ioctls_out;
@@ -1715,7 +1715,7 @@ static int userfaultfd_unregister(struct userfaultfd_ctx *ctx,
 		vma = mas_next(&mas, end - 1);
 	} while (vma);
 out_unlock:
-	up_write(&mm->mmap_sem);
+	mmap_write_unlock(mm);
 	mmput(mm);
 out:
 	return ret;

@@ -952,7 +952,7 @@ out:
 	if (offset_in_page(ret))
 		locked = 0;
 	if (!downgraded)
-		up_write(&current->mm->mmap_sem);
+		mmap_write_unlock(current->mm);
 	else
 		up_read(&current->mm->mmap_sem);
 	if (locked && new_len > old_len)

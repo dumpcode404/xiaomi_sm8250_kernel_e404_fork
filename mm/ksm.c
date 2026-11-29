@@ -2567,7 +2567,7 @@ void __ksm_exit(struct mm_struct *mm)
 		mmdrop(mm);
 	} else if (mm_slot) {
 		down_write(&mm->mmap_sem);
-		up_write(&mm->mmap_sem);
+		mmap_write_unlock(mm);
 	}
 }
 
