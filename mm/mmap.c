@@ -79,7 +79,7 @@ static void unmap_region(struct mm_struct *mm, struct maple_tree *mt,
 		struct vm_area_struct *vma, struct vm_area_struct *prev,
 		struct vm_area_struct *next, unsigned long start,
 		unsigned long end, unsigned long tree_start,
-		unsigned long tree_end);
+		unsigned long tree_end, bool mm_wr_locked);
 
 /* description of effects of mapping type and prot in current implementation.
  * this is due to the limited x86 page protection hardware.  The expected
@@ -1909,7 +1909,7 @@ unmap_and_free_vma:
 
 	/* Undo any partial mapping done by a device driver. */
 	unmap_region(mm, mas.tree, vma, prev, next, vma->vm_start, vma->vm_end,
-		       vma->vm_end, vma->vm_end);
+		       vma->vm_end, vma->vm_end, true);
 	if (writable_file_mapping)
 		mapping_unmap_writable(file->f_mapping);
 	if (vm_flags & VM_DENYWRITE)
@@ -2627,7 +2627,8 @@ static void unmap_region(struct mm_struct *mm, struct maple_tree *mt,
 		struct vm_area_struct *vma, struct vm_area_struct *prev,
 		struct vm_area_struct *next,
 		unsigned long start, unsigned long end,
-		unsigned long tree_start, unsigned long tree_end)
+		unsigned long tree_start, unsigned long tree_end,
+		bool mm_wr_locked)
 {
 	struct mmu_gather tlb;
 	struct vm_area_struct *cur_vma;
@@ -2636,7 +2637,8 @@ static void unmap_region(struct mm_struct *mm, struct maple_tree *mt,
 	lru_add_drain();
 	tlb_gather_mmu(&tlb, mm, start, end);
 	update_hiwater_rss(mm);
-	unmap_vmas(&tlb, mt, vma, start, end, tree_start, tree_end);
+	unmap_vmas(&tlb, mt, vma, start, end, tree_start, tree_end,
+		   mm_wr_locked);
 	cur_vma = vma;
 	do {
 		if ((cur_vma->vm_flags & (VM_PFNMAP|VM_MIXEDMAP)) != 0) {
@@ -2917,7 +2919,12 @@ do_mas_align_munmap(struct ma_state *mas, struct vm_area_struct *vma,
 			mmap_write_downgrade(mm);
 	}
 
-	unmap_region(mm, &mt_detach, vma, prev, next, start, end, 1, count);
+	/*
+	 * Page tables can be freed without the write lock because the VMAs
+	 * were isolated before mmap_sem was downgraded.
+	 */
+	unmap_region(mm, &mt_detach, vma, prev, next, start, end, 1, count,
+		     !downgrade);
 	/* Statistics and freeing VMAs */
 	mas_set(&mas_detach, 0);
 	remove_mt(mm, &mas_detach);
@@ -3383,7 +3390,8 @@ void exit_mmap(struct mm_struct *mm)
 	tlb_gather_mmu(&tlb, mm, 0, -1);
 	/* update_hiwater_rss(mm) here? but nobody should be looking */
 	/* Use ULONG_MAX here to ensure all VMAs in the mm are unmapped */
-	unmap_vmas(&tlb, &mm->mm_mt, vma, 0, ULONG_MAX, vma->vm_end, ULONG_MAX);
+	unmap_vmas(&tlb, &mm->mm_mt, vma, 0, ULONG_MAX, vma->vm_end, ULONG_MAX,
+		   true);
 	mt_clear_in_rcu(&mm->mm_mt);
 	free_pgtables(&tlb, &mm->mm_mt, vma, FIRST_USER_ADDRESS,
 		      USER_PGTABLES_CEILING, vma->vm_end,
