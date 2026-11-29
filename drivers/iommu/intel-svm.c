@@ -630,8 +630,8 @@ static irqreturn_t prq_event_thread(int irq, void *d)
 			goto bad_req;
 
 		down_read(&svm->mm->mmap_sem);
-		vma = find_extend_vma(svm->mm, address);
-		if (!vma || address < vma->vm_start)
+		vma = vma_lookup(svm->mm, address);
+		if (!vma)
 			goto invalid;
 
 		if (access_error(vma, req))
