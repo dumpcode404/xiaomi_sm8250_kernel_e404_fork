@@ -2841,6 +2841,7 @@ do_mas_align_munmap(struct ma_state *mas, struct vm_area_struct *vma,
 
 			mas_set(mas, end);
 			split = mas_prev(mas, 0);
+			vma_start_write(split);
 			mas_set(&mas_detach, count);
 			error = mas_store_gfp(&mas_detach, split, GFP_KERNEL);
 			if (error)
@@ -2855,6 +2856,7 @@ do_mas_align_munmap(struct ma_state *mas, struct vm_area_struct *vma,
 			break;
 		}
 
+		vma_start_write(next);
 		mas_set(&mas_detach, count);
 		error = mas_store_gfp(&mas_detach, next, GFP_KERNEL);
 		if (error)
