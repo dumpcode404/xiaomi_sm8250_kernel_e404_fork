@@ -484,7 +484,7 @@ static void __vma_link_file(struct vm_area_struct *vma)
 static int vma_link(struct mm_struct *mm, struct vm_area_struct *vma)
 {
 	struct address_space *mapping = NULL;
-	MA_STATE(mas, &mm->mm_mt, 0, 0);
+	MA_STATE(mas, &mm->mm_mt, vma->vm_start, vma->vm_end - 1);
 
 	if (mas_preallocate(&mas, vma, GFP_KERNEL))
 		return -ENOMEM;
@@ -554,6 +554,7 @@ inline int vma_expand(struct ma_state *mas, struct vm_area_struct *vma,
 	/* Only handles expanding */
 	VM_BUG_ON(vma->vm_start < start || vma->vm_end > end);
 
+	mas_set_range(mas, start, end - 1);
 	if (mas_preallocate(mas, vma, GFP_KERNEL))
 		goto nomem;
 
@@ -649,7 +650,7 @@ int __vma_adjust(struct vm_area_struct *vma, unsigned long start,
 	 * preallocated states below are consumed by the restore stores;
 	 * preallocation happens before any mutation so ENOMEM unwinds
 	 * cleanly with both trees untouched. */
-	MA_STATE(mas, &mm->mm_mt, 0, 0);
+	MA_STATE(mas, &mm->mm_mt, start, end - 1);
 	MA_STATE(mas_next, &mm->mm_mt, 0, 0);
 	MA_STATE(mas_insert, &mm->mm_mt, 0, 0);
 
@@ -2281,6 +2282,7 @@ static int expand_upwards(struct vm_area_struct *vma, unsigned long address)
 		if (vma->vm_pgoff + (size >> PAGE_SHIFT) >= vma->vm_pgoff) {
 			error = acct_stack_growth(vma, size, grow);
 			if (!error) {
+				mas_set_range(&mas, vma->vm_start, address - 1);
 				/*
 				 * Dual-maintain mm_mt: preallocate first so
 				 * ENOMEM unwinds before any mutation (GFP_KERNEL
@@ -2375,6 +2377,7 @@ int expand_downwards(struct vm_area_struct *vma, unsigned long address)
 		if (grow <= vma->vm_pgoff) {
 			error = acct_stack_growth(vma, size, grow);
 			if (!error) {
+				mas_set_range(&mas, address, vma->vm_end - 1);
 				/*
 				 * Dual-maintain mm_mt: preallocate first so
 				 * ENOMEM unwinds before any mutation (GFP_KERNEL
@@ -2975,7 +2978,7 @@ static int __vm_munmap(unsigned long start, size_t len, bool downgrade)
 	int ret;
 	struct mm_struct *mm = current->mm;
 	LIST_HEAD(uf);
-	MA_STATE(mas, &mm->mm_mt, start, start);
+	MA_STATE(mas, &mm->mm_mt, start, start + len);
 
 	if (mmap_write_lock_killable(mm))
 		return -EINTR;
