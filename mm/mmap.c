@@ -3365,6 +3365,7 @@ void exit_mmap(struct mm_struct *mm)
 		up_write(&mm->mmap_sem);
 	}
 
+	mmap_write_lock(mm);
 	if (mm->locked_vm) {
 		mas_for_each(&mas, vma, ULONG_MAX) {
 			if (vma->vm_flags & VM_LOCKED) {
@@ -3375,7 +3376,6 @@ void exit_mmap(struct mm_struct *mm)
 		mas_set(&mas, 0);
 	}
 
-	mmap_write_lock(mm);
 	arch_exit_mmap(mm);
 
 	vma = mas_find(&mas, ULONG_MAX);
