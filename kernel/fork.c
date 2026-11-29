@@ -435,10 +435,11 @@ EXPORT_SYMBOL(free_task);
 static __latent_entropy int dup_mmap(struct mm_struct *mm,
 					struct mm_struct *oldmm)
 {
-	struct vm_area_struct *mpnt, *tmp, *prev, **pprev;
+	struct vm_area_struct *mpnt, *tmp;
 	int retval;
 	unsigned long charge;
 	MA_STATE(mas, &mm->mm_mt, 0, 0);
+	MA_STATE(old_mas, &oldmm->mm_mt, 0, 0);
 	LIST_HEAD(uf);
 
 	uprobe_start_dup_mmap();
@@ -461,7 +462,6 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	mm->exec_vm = oldmm->exec_vm;
 	mm->stack_vm = oldmm->stack_vm;
 
-	pprev = &mm->mmap;
 	retval = ksm_fork(mm, oldmm);
 	if (retval)
 		goto out;
@@ -477,8 +477,7 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	if (retval)
 		goto out;
 
-	prev = NULL;
-	for (mpnt = oldmm->mmap; mpnt; mpnt = mpnt->vm_next) {
+	mas_for_each(&old_mas, mpnt, ULONG_MAX) {
 		struct file *file;
 
 		if (mpnt->vm_flags & VM_DONTCOPY) {
@@ -519,15 +518,14 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 		} else if (anon_vma_fork(tmp, mpnt))
 			goto fail_nomem_anon_vma_fork;
 		tmp->vm_flags &= ~(VM_LOCKED | VM_LOCKONFAULT);
-		tmp->vm_next = tmp->vm_prev = NULL;
 
 		/*
-		 * Dual-maintain mm_mt: index/last must be set explicitly
-		 * as the mas cursor is reused across loop iterations.
-		 * Store before tmp is linked into the file's i_mmap tree
-		 * or the mm's vma list, so that a failure here can be
-		 * unwound by fail_nomem_mas_store without leaving tmp
-		 * reachable or leaking the file reference.
+		 * mm_mt index/last must be set explicitly as the mas
+		 * cursor is reused across loop iterations.  Store before
+		 * tmp is linked into the file's i_mmap tree, so that a
+		 * failure here can be unwound by fail_nomem_mas_store
+		 * without leaving tmp reachable or leaking the file
+		 * reference.
 		 */
 		mas.index = tmp->vm_start;
 		mas.last = tmp->vm_end - 1;
@@ -560,14 +558,6 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 		 */
 		if (is_vm_hugetlb_page(tmp))
 			reset_vma_resv_huge_pages(tmp);
-
-		/*
-		 * Link in the new vma and copy the page table entries.
-		 */
-		*pprev = tmp;
-		pprev = &tmp->vm_next;
-		tmp->vm_prev = prev;
-		prev = tmp;
 
 		mm->map_count++;
 		if (!(tmp->vm_flags & VM_WIPEONFORK))
@@ -989,7 +979,6 @@ static void mm_init_uprobes_state(struct mm_struct *mm)
 static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p,
 	struct user_namespace *user_ns)
 {
-	mm->mmap = NULL;
 	mm->mm_rb = RB_ROOT; /* KABI dummy - keep empty, do not use */
 #ifdef CONFIG_MAPLE_TREE
 	/*
