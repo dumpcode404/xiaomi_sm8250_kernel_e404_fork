@@ -3382,23 +3382,17 @@ static bool get_next_vma(struct mm_walk *walk, unsigned long mask, unsigned long
 {
 	unsigned long next = round_up(*end, size);
 	unsigned long limit = (next | ~mask) + 1;
+	VMA_ITERATOR(vmi, walk->mm, next);
 
 	VM_WARN_ON_ONCE(mask & size);
 	VM_WARN_ON_ONCE((next & mask) != (*start & mask));
 
-	while (walk->vma) {
-		if (next >= walk->vma->vm_end) {
-			walk->vma = walk->vma->vm_next;
-			continue;
-		}
-
+	for_each_vma(vmi, walk->vma) {
 		if (limit && limit <= walk->vma->vm_start)
 			return false;
 
-		if (should_skip_vma(walk->vma->vm_start, walk->vma->vm_end, walk)) {
-			walk->vma = walk->vma->vm_next;
+		if (should_skip_vma(walk->vma->vm_start, walk->vma->vm_end, walk))
 			continue;
-		}
 
 		*start = max(next, walk->vma->vm_start);
 		*end = min(limit - 1, walk->vma->vm_end - 1) + 1;
@@ -3769,6 +3763,7 @@ done:
 static const struct mm_walk_ops lru_gen_mm_walk_ops = {
 	.test_walk = should_skip_vma,
 	.p4d_entry = walk_pud_range,
+	.walk_lock = PGWALK_RDLOCK,
 };
 
 static void walk_mm(struct lruvec *lruvec, struct mm_struct *mm, struct lru_gen_mm_walk *walk)

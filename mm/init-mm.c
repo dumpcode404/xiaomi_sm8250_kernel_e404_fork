@@ -30,7 +30,8 @@ struct mm_struct init_mm = {
 #ifdef CONFIG_MAPLE_TREE
 	.mm_mt		= {
 		.ma_lock = __SPIN_LOCK_UNLOCKED(init_mm.mm_mt.ma_lock),
-		.ma_flags = MT_FLAGS_ALLOC_RANGE | MT_FLAGS_LOCK_EXTERN,
+		.ma_flags = MT_FLAGS_ALLOC_RANGE | MT_FLAGS_LOCK_EXTERN |
+			    MT_FLAGS_USE_RCU,
 		.ma_root = NULL,
 	},
 #endif
@@ -41,6 +42,9 @@ struct mm_struct init_mm = {
 	.page_table_lock =  __SPIN_LOCK_UNLOCKED(init_mm.page_table_lock),
 	.arg_lock	=  __SPIN_LOCK_UNLOCKED(init_mm.arg_lock),
 	.mmlist		= LIST_HEAD_INIT(init_mm.mmlist),
+#ifdef CONFIG_PER_VMA_LOCK
+	.mm_lock_seq	= 0,
+#endif
 	.user_ns	= &init_user_ns,
 	.cpu_bitmap	= { [BITS_TO_LONGS(NR_CPUS)] = 0},
 	INIT_MM_CONTEXT(init_mm)

@@ -784,6 +784,7 @@ static const struct mm_walk_ops hmm_walk_ops = {
 	.pte_hole	= hmm_vma_walk_hole,
 	.hugetlb_entry	= NULL,
 	.test_walk	= NULL,
+	.walk_lock	= PGWALK_RDLOCK,
 };
 
 /*
@@ -1105,7 +1106,7 @@ static int hmm_devmem_pages_create(struct hmm_devmem *devmem)
 	return 0;
 
 error_add_memory:
-	untrack_pfn(NULL, PHYS_PFN(align_start), align_size);
+	untrack_pfn(NULL, PHYS_PFN(align_start), align_size, true);
 error_radix:
 	hmm_devmem_radix_release(devmem->resource);
 error:

@@ -177,7 +177,7 @@ static const struct vm_operations_struct rmnet_shs_vm_ops_netdev = {
 static int rmnet_shs_mmap_caps(struct file *filp, struct vm_area_struct *vma)
 {
 	vma->vm_ops = &rmnet_shs_vm_ops_caps;
-	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_private_data = filp->private_data;
 
 	return 0;
@@ -186,7 +186,7 @@ static int rmnet_shs_mmap_caps(struct file *filp, struct vm_area_struct *vma)
 static int rmnet_shs_mmap_g_flows(struct file *filp, struct vm_area_struct *vma)
 {
 	vma->vm_ops = &rmnet_shs_vm_ops_g_flows;
-	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_private_data = filp->private_data;
 
 	return 0;
@@ -195,7 +195,7 @@ static int rmnet_shs_mmap_g_flows(struct file *filp, struct vm_area_struct *vma)
 static int rmnet_shs_mmap_ss_flows(struct file *filp, struct vm_area_struct *vma)
 {
 	vma->vm_ops = &rmnet_shs_vm_ops_ss_flows;
-	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_private_data = filp->private_data;
 
 	return 0;
@@ -204,7 +204,7 @@ static int rmnet_shs_mmap_ss_flows(struct file *filp, struct vm_area_struct *vma
 static int rmnet_shs_mmap_netdev(struct file *filp, struct vm_area_struct *vma)
 {
 	vma->vm_ops = &rmnet_shs_vm_ops_netdev;
-	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_private_data = filp->private_data;
 
 	return 0;
