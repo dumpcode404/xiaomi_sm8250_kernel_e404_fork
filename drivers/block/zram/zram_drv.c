@@ -490,14 +490,15 @@ static ssize_t idle_store(struct device *dev,
 			u64 uptime_sec = ktime_get_boottime_seconds();
 
 			/*
-			 * No slot can be older than the system uptime.
-			 * Without this clamp an age larger than the uptime
-			 * underflows the cutoff computation below and no
-			 * page is ever marked idle. Backport of the
-			 * cutoff clamp from mainline 59042a88efe1.
+			 * No slot can have been accessed before the system
+			 * booted, so an age that reaches back past uptime
+			 * cannot match any slot. Do not fall through to the
+			 * zero cutoff, which marks every slot idle.
 			 */
-			if (age_sec < uptime_sec)
-				cutoff_time = ktime_sub(ktime_get_boottime(),
+			if (age_sec >= uptime_sec)
+				return len;
+
+			cutoff_time = ktime_sub(ktime_get_boottime(),
 					ns_to_ktime(age_sec * NSEC_PER_SEC));
 		} else
 			goto out;

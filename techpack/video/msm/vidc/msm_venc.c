@@ -1140,7 +1140,7 @@ int msm_venc_inst_init(struct msm_vidc_inst *inst)
 		ARRAY_SIZE(venc_output_formats),
 		f->fmt.pix_mp.pixelformat, inst->sid);
 	if (!fmt_desc) {
-		s_vpr_e(inst->sid, "Invalid fmt set : %x\n",
+		s_vpr_l(inst->sid, "Invalid fmt set : %x\n",
 			f->fmt.pix_mp.pixelformat);
 		return -EINVAL;
 	}
@@ -1164,7 +1164,7 @@ int msm_venc_inst_init(struct msm_vidc_inst *inst)
 		ARRAY_SIZE(venc_input_formats), f->fmt.pix_mp.pixelformat,
 		inst->sid);
 	if (!fmt_desc) {
-		s_vpr_e(inst->sid, "Invalid fmt set : %x\n",
+		s_vpr_l(inst->sid, "Invalid fmt set : %x\n",
 			f->fmt.pix_mp.pixelformat);
 		return -EINVAL;
 	}
@@ -1312,7 +1312,7 @@ int msm_venc_s_fmt(struct msm_vidc_inst *inst, struct v4l2_format *f)
 			ARRAY_SIZE(venc_output_formats),
 			f->fmt.pix_mp.pixelformat, inst->sid);
 		if (!fmt_desc) {
-			s_vpr_e(inst->sid, "Invalid fmt set : %x\n",
+			s_vpr_l(inst->sid, "Invalid fmt set : %x\n",
 				f->fmt.pix_mp.pixelformat);
 			return -EINVAL;
 		}
@@ -1363,7 +1363,7 @@ int msm_venc_s_fmt(struct msm_vidc_inst *inst, struct v4l2_format *f)
 			ARRAY_SIZE(venc_input_formats),
 			f->fmt.pix_mp.pixelformat, inst->sid);
 		if (!fmt_desc) {
-			s_vpr_e(inst->sid, "Invalid fmt set : %x\n",
+			s_vpr_l(inst->sid, "Invalid fmt set : %x\n",
 				f->fmt.pix_mp.pixelformat);
 			return -EINVAL;
 		}

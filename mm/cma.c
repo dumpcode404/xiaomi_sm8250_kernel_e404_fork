@@ -577,6 +577,7 @@ EXPORT_SYMBOL_GPL(cma_alloc);
 bool cma_release(struct cma *cma, const struct page *pages, unsigned int count)
 {
 	unsigned long pfn;
+	unsigned long i, leaked = 0;
 
 	if (!cma || !pages)
 		return false;
@@ -589,6 +590,21 @@ bool cma_release(struct cma *cma, const struct page *pages, unsigned int count)
 		return false;
 
 	VM_BUG_ON(pfn + count > cma->base_pfn + cma->count);
+
+	/*
+	 * A driver may free a CMA area before quiescing DMA. Do not free
+	 * the pages or clear the bitmap while any of them is still in use:
+	 * handing the same PFN to a new owner would corrupt both users.
+	 * The region is intentionally leaked in that case.
+	 */
+	for (i = 0; i < count; i++)
+		leaked += page_count(pfn_to_page(pfn + i)) != 1;
+
+	if (leaked) {
+		pr_warn_ratelimited("%s: %lu pages are still in use, not freeing CMA region!\n",
+				    __func__, leaked);
+		return true;
+	}
 
 	free_contig_range(pfn, count);
 	cma_clear_bitmap(cma, pfn, count);
