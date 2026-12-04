@@ -70,11 +70,11 @@ static const char *ln8000_dev_name[] = {
 #define ln_dbg(fmt, ...)                        \
 	do {                                            \
 		if (info->dev_role == LN_ROLE_STANDALONE)   \
-			printk(KERN_DEBUG "ln8000-standalone: %s: " fmt, __func__, ##__VA_ARGS__); \
+			pr_debug("ln8000-standalone: %s: " fmt, __func__, ##__VA_ARGS__); \
 		else if (info->dev_role == LN_ROLE_MASTER)                              \
-			printk(KERN_DEBUG "ln8000-master: %s: " fmt, __func__, ##__VA_ARGS__); \
+			pr_debug("ln8000-master: %s: " fmt, __func__, ##__VA_ARGS__); \
 		else                                                                    \
-			printk(KERN_DEBUG "ln8000-slave: %s: " fmt, __func__, ##__VA_ARGS__); \
+			pr_debug("ln8000-slave: %s: " fmt, __func__, ##__VA_ARGS__); \
 	} while (0);
 
 #define LN8000_REG_PRINT(reg_addr, val)                         \
@@ -97,7 +97,7 @@ do {                                                                    \
 #define LN8000_BIT_CHECK(val, idx, desc)		\
 do {							\
 	if (val & (1<<idx))				\
-		ln_info("-> %s\n", desc)		\
+		ln_dbg("-> %s\n", desc)		\
 } while (0);
 
 #define LN8000_USE_GPIO(pdata) ((pdata != NULL) && (!IS_ERR_OR_NULL(pdata->irq_gpio)))
@@ -536,14 +536,14 @@ static void ln8000_print_regmap(struct ln8000_info *info)
 		}
 		sprintf(temp_buf + strlen(temp_buf), "0x%02X[0x%02X],", LN8000_REG_INT1_MSK + i, regs[i]);
 		if (((i+1) % 10 == 0) || ((i+1) == print_reg_num)) {
-			ln_info("%s\n", temp_buf);
+			ln_dbg("%s\n", temp_buf);
 			memset(temp_buf, 0x0, sizeof(temp_buf));
 		}
 	}
 	ln8000_read_reg(info, LN8000_REG_BC_OP_1, &regs[0]);
 	ln8000_read_reg(info, LN8000_REG_PRODUCT_ID, &regs[1]);
 	ln8000_read_reg(info, LN8000_REG_BC_STS_B, &regs[2]);
-	ln_info("dual-config: 0x41=[0x%x], 0x31=[0x%x], 0x4A=[0x%x]\n", regs[0], regs[1], regs[2]);
+	ln_dbg("dual-config: 0x41=[0x%x], 0x31=[0x%x], 0x4A=[0x%x]\n", regs[0], regs[1], regs[2]);
 }
 
 /**
@@ -607,10 +607,10 @@ static void ln8000_irq_sleep(struct ln8000_info *info, int suspend)
 		return;
 
 	if (suspend) {
-		ln_info("disable/suspend IRQ\n");
+		ln_dbg("disable/suspend IRQ\n");
 		disable_irq(info->client->irq);
 	} else {
-		ln_info("enable/resume IRQ\n");
+		ln_dbg("enable/resume IRQ\n");
 		enable_irq(info->client->irq);
 	}
 }
@@ -961,7 +961,7 @@ static int psy_chg_get_ti_fault_status(struct ln8000_info *info)
 	}
 
 	if (fault) {
-		ln_info("fault=0x%x\n", fault);
+		ln_dbg("fault=0x%x\n", fault);
 	}
 
 	return fault;
@@ -1494,7 +1494,7 @@ static irqreturn_t ln8000_interrupt_handler(int irq, void *data)
 	u32 int_reg, int_msk;
 	u8 masked_int;
 	int ret;
-	ln_err("ln8000_interrupt_handler enter!\n");
+	ln_dbg("ln8000_interrupt_handler enter!\n");
 	ret = ln8000_read_int_value(info, &int_reg);
 	if (IS_ERR_VALUE((unsigned long)ret)) {
 		ln_err("fail to read INT reg (ret=%d)\n", ret);
@@ -1503,7 +1503,7 @@ static irqreturn_t ln8000_interrupt_handler(int irq, void *data)
 	ln8000_read_reg(info, LN8000_REG_INT1_MSK, &int_msk);
 	masked_int = int_reg & ~int_msk;
 
-	ln_info("int_reg=0x%x, int_msk=0x%x, masked_int=0x%x\n", int_reg, int_msk, masked_int);
+	ln_dbg("int_reg=0x%x, int_msk=0x%x, masked_int=0x%x\n", int_reg, int_msk, masked_int);
 
 	ln8000_print_regmap(info);
 	LN8000_BIT_CHECK(masked_int, 7, "(INT) FAULT_INT");
