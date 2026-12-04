@@ -2430,13 +2430,13 @@ static int __bpf_redirect_neigh(struct sk_buff *skb, struct net_device *dev,
 
 	if (unlikely(skb->mac_header >= skb->network_header))
 		goto out;
-	bpf_push_mac_rcsum(skb);
 	if (is_multicast_ether_addr(ethh->h_dest))
 		goto out;
 
 	skb_pull(skb, sizeof(*ethh));
 	skb_unset_mac_header(skb);
 	skb_reset_network_header(skb);
+	skb_forward_csum(skb);
 
 	if (skb->protocol == htons(ETH_P_IP))
 		return __bpf_redirect_neigh_v4(skb, dev, nh);
