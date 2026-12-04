@@ -3570,13 +3570,16 @@ static int mem_cgroup_swappiness_write(struct cgroup_subsys_state *css,
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
 
-	if (val > 100)
+	/* E404: the global swappiness is locked at 200, so do not let the
+	 * legacy cgroup v1 root file write it behind userspace's back.
+	 */
+	if (!css->parent)
+		return -EPERM;
+
+	if (val > 200)
 		return -EINVAL;
 
-	if (css->parent)
-		memcg->swappiness = val;
-	else
-		vm_swappiness = val;
+	memcg->swappiness = val;
 
 	return 0;
 }

@@ -174,11 +174,12 @@ struct scan_control {
 #endif
 
 /*
- * From 0 .. 100.  Higher means more swappy.
- * E404: 100 for Android + ZRAM + MGLRU to balance anon/file
- * and avoid file thrash -> sudden anon swap storm (stutter).
+ * From 0 .. 200.  Higher means more swappy.
+ * E404: 200 for the MGLRU experiment (MGLRU weighs anon gain as
+ * swappiness and file gain as 200 - swappiness). Userspace can only
+ * read /proc/sys/vm/swappiness, it cannot change it.
  */
-int vm_swappiness = 100;
+int vm_swappiness = 200;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
