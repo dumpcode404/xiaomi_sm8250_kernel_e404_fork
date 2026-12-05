@@ -1986,6 +1986,7 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
 	list_splice(&pages_to_free, page_list);
 }
 
+#ifdef CONFIG_LRU_GEN
 /*
  * Twin of putback_inactive_pages() that restores clean, unreferenced pages
  * at the LRU tail instead of the head, so rotation-missed pages stay prime
@@ -2038,6 +2039,7 @@ putback_inactive_pages_tail(struct lruvec *lruvec, struct list_head *page_list)
 	 */
 	list_splice(&pages_to_free, page_list);
 }
+#endif /* CONFIG_LRU_GEN */
 
 /*
  * If a kernel thread (such as nfsd for loop-back mounts) services
