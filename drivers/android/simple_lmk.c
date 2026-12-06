@@ -136,7 +136,8 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 	if (!down_read_trylock(&mm->mmap_sem))
 		return 0;
 
-	for (vma = mm->mmap; vma; vma = vma->vm_next) {
+	VMA_ITERATOR(vmi, mm, 0);
+	for_each_vma(vmi, vma) {
 		bool vma_locked = vma_start_read(vma);
 		unsigned long addr = vma->vm_start;
 		unsigned long vend = vma->vm_end;
