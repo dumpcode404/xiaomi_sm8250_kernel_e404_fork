@@ -365,25 +365,21 @@ static void page_inc_refs(struct page *page)
 	if (PageUnevictable(page))
 		return;
 
+	/* see the comment on LRU_REFS_FLAGS */
 	if (!PageReferenced(page)) {
-		SetPageReferenced(page);
+		set_mask_bits(&page->flags, LRU_REFS_MASK, BIT(PG_referenced));
 		return;
 	}
 
-	if (!PageWorkingset(page)) {
-		SetPageWorkingset(page);
-		return;
-	}
-
-	/* see the comment on MAX_NR_TIERS */
 	do {
 		old_flags = READ_ONCE(page->flags);
-		new_flags = old_flags & LRU_REFS_MASK;
-		if (new_flags == LRU_REFS_MASK)
-			break;
+		if ((old_flags & LRU_REFS_MASK) == LRU_REFS_MASK) {
+			if (!PageWorkingset(page))
+				SetPageWorkingset(page);
+			return;
+		}
 
-		new_flags += BIT(LRU_REFS_PGOFF);
-		new_flags |= old_flags & ~LRU_REFS_MASK;
+		new_flags = old_flags + BIT(LRU_REFS_PGOFF);
 	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 }
 
@@ -396,7 +392,7 @@ static bool page_clear_refs(struct page *page)
 	if (gen < 0)
 		return true;
 
-	set_mask_bits(&page->flags, LRU_REFS_MASK | LRU_REFS_FLAGS, 0);
+	set_mask_bits(&page->flags, LRU_REFS_FLAGS | BIT(PG_workingset), 0);
 
 	lrugen = &page_lruvec(page)->lrugen;
 	/* whether can do without shuffling under the LRU lock */
