@@ -386,9 +386,30 @@ static void page_inc_refs(struct page *page)
 		new_flags |= old_flags & ~LRU_REFS_MASK;
 	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 }
+
+static bool page_clear_refs(struct page *page)
+{
+	struct lru_gen_struct *lrugen;
+	int gen = page_lru_gen(page);
+	int type = page_is_file_cache(page);
+
+	if (gen < 0)
+		return true;
+
+	set_mask_bits(&page->flags, LRU_REFS_MASK | LRU_REFS_FLAGS, 0);
+
+	lrugen = &page_lruvec(page)->lrugen;
+	/* whether can do without shuffling under the LRU lock */
+	return gen == lru_gen_from_seq(READ_ONCE(lrugen->min_seq[type]));
+}
 #else
 static void page_inc_refs(struct page *page)
 {
+}
+
+static bool page_clear_refs(struct page *page)
+{
+	return false;
 }
 #endif /* CONFIG_LRU_GEN */
 
@@ -605,7 +626,10 @@ static void lru_lazyfree_fn(struct page *page, struct lruvec *lruvec,
 	    !PageSwapCache(page) && !PageUnevictable(page)) {
 		del_page_from_lru_list(page, lruvec);
 		ClearPageActive(page);
-		ClearPageReferenced(page);
+		if (lru_gen_enabled())
+			page_clear_refs(page);
+		else
+			ClearPageReferenced(page);
 		/*
 		 * lazyfree pages are clean anonymous pages. They have
 		 * SwapBacked flag cleared to distinguish normal anonymous
@@ -674,6 +698,9 @@ void deactivate_file_page(struct page *page)
 	if (PageUnevictable(page))
 		return;
 
+	if (lru_gen_enabled() && page_clear_refs(page))
+		return;
+
 	if (likely(get_page_unless_zero(page))) {
 		struct pagevec *pvec = &get_cpu_var(lru_deactivate_file_pvecs);
 
@@ -693,7 +720,13 @@ void deactivate_file_page(struct page *page)
  */
 void deactivate_page(struct page *page)
 {
-	if (PageLRU(page) && PageActive(page) && !PageUnevictable(page)) {
+	if (PageUnevictable(page))
+		return;
+
+	if (lru_gen_enabled() ? page_clear_refs(page) : !PageActive(page))
+		return;
+
+	if (PageLRU(page) && PageActive(page)) {
 		struct pagevec *pvec = &get_cpu_var(lru_deactivate_pvecs);
 
 		get_page(page);
