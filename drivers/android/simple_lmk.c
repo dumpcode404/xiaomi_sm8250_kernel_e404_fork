@@ -229,16 +229,122 @@ static unsigned long get_total_mm_pages(struct mm_struct *mm)
  * cannot make freshly launched apps look cold to reclaim (which
  * would bounce their pages out and refault them during launch).
  * The caller must guarantee @mm stays alive (mmget) and must NOT
- * hold rcu_read_lock(): the walk takes mmap_read_lock() and may
- * block, and cond_resched()s between PMDs/VMAs so it never stalls a
- * CPU the way the in-RCU version did. Per-VMA locking
- * (vma_start_read/vma_end_read) and the per-PMD ptl mirror the
- * patterns in mm/madvise.c. Work is bounded per-mm (examined present
+ * hold rcu_read_lock() across the call. VMAs are visited one at a
+ * time via lock_vma_under_rcu() (the arm64 fault path's entry
+ * point, backed by mm_mt in RCU mode) with a brief mmap_read_lock +
+ * find_vma() fallback per VMA, so no mmap lock is held across the
+ * walk and sampled processes' writers are not blocked by the
+ * sweep; cond_resched() between VMAs/PMDs keeps it preemptible.
+ * The per-PMD ptl mirrors the pattern in mm/madvise.c. Work is
+ * bounded per-mm (examined present
  * pages, adaptive early stop once the hot ratio is decisive) and by
  * the caller's candidate budget.
  */
 #define SLMK_SAMPLE_MAX_PAGES (256UL << 10)
 #define SLMK_SAMPLE_EARLY_PAGES 8192UL
+
+/* Walk one VMA's PMDs counting young pages. Caller holds the VMA
+ * stable (per-VMA read lock or mmap_read_lock) and *done is set when
+ * the examined-page limit is reached. */
+static void mm_hot_walk_vma(struct mm_struct *mm, struct vm_area_struct *vma,
+			    unsigned long *hot, unsigned long *examined,
+			    unsigned long limit, bool *done)
+{
+	unsigned long addr = vma->vm_start;
+	unsigned long vend = vma->vm_end;
+
+	while (addr < vend && !*done) {
+		pgd_t *pgd = pgd_offset(mm, addr);
+		pud_t *pud;
+		pmd_t *pmd;
+		spinlock_t *ptl;
+		unsigned long next;
+
+		if (pgd_none(*pgd)) {
+			addr = pgd_addr_end(addr, vend);
+			continue;
+		}
+		pud = pud_offset(pgd, addr);
+		if (pud_none(*pud) || pud_bad(*pud)) {
+			addr = pud_addr_end(addr, vend);
+			continue;
+		}
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE_PUD
+		if (pud_trans_huge(*pud)) {
+			addr = pud_addr_end(addr, vend);
+			continue;
+		}
+#endif
+		pmd = pmd_offset(pud, addr);
+		next = pmd_addr_end(addr, vend);
+
+		/*
+		 * Lock first, then classify: a concurrent fault
+		 * in this mm (also under mmap_read_lock) can
+		 * install or split a huge PMD between a lockless
+		 * check and pte_offset_map_lock(), which would
+		 * then walk garbage as if it were a PTE table.
+		 */
+		ptl = pmd_lock(mm, pmd);
+		if (pmd_none(*pmd) || pmd_bad(*pmd) ||
+		    pmd_devmap(*pmd)) {
+			spin_unlock(ptl);
+			addr = next;
+			continue;
+		}
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		if (pmd_trans_huge(*pmd)) {
+			if (pmd_young(*pmd))
+				*hot += HPAGE_PMD_NR;
+			*examined += HPAGE_PMD_NR;
+			spin_unlock(ptl);
+			cond_resched();
+			addr = next;
+			if (*examined >= limit)
+				*done = true;
+			continue;
+		}
+#endif
+		{
+			pte_t *pte, *orig_pte;
+			unsigned long cur;
+
+			orig_pte = pte = pte_offset_map(pmd, addr);
+			for (cur = addr; cur < next;
+			     cur += PAGE_SIZE, pte++) {
+				pte_t ptent = *pte;
+
+				if (!pte_present(ptent) ||
+				    pte_special(ptent))
+					continue;
+				(*examined)++;
+				if (pte_young(ptent))
+					(*hot)++;
+				if (*examined >= limit) {
+					*done = true;
+					break;
+				}
+				/*
+				 * Decisive early stop: once enough
+				 * pages were sampled and the hot
+				 * ratio is clearly low or high, the
+				 * scaled estimate below is plenty
+				 * for ordering purposes.
+				 */
+				if (*examined >= SLMK_SAMPLE_EARLY_PAGES &&
+				    (*hot * 4 < *examined ||
+				     *hot * 2 > *examined)) {
+					*done = true;
+					break;
+				}
+			}
+			pte_unmap(orig_pte);
+			spin_unlock(ptl);
+			addr = next;
+			cond_resched();
+		}
+	}
+}
 
 static unsigned long mm_hot_pages(struct mm_struct *mm,
 				  unsigned long total_size,
@@ -246,116 +352,48 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 {
 	unsigned long hot = 0, examined = 0;
 	unsigned long limit = min(SLMK_SAMPLE_MAX_PAGES, *budget);
-	struct vm_area_struct *vma;
-	VMA_ITERATOR(vmi, mm, 0);
+	unsigned long addr = 0;
+	bool done = false;
 
-	mmap_read_lock(mm);
+	/*
+	 * Iterate VMAs locklessly where possible: with mm_mt in RCU
+	 * mode, lock_vma_under_rcu() (the same entry the arm64 fault
+	 * path uses) hands us one VMA read-locked at a time, so no
+	 * mmap lock is held across the walk and sampled processes'
+	 * mmap writers are not blocked by the sweep. Fall back to a
+	 * brief mmap_read_lock + find_vma() whenever the RCU attempt
+	 * fails (hole, contention, detached), exactly like the fault
+	 * path does. Each iteration advances addr to the VMA end, so
+	 * termination does not depend on which path served it.
+	 */
+	while (!done) {
+		struct vm_area_struct *vma = NULL;
+		unsigned long vend;
 
-	for_each_vma(vmi, vma) {
-		bool vma_locked = vma_start_read(vma);
-		unsigned long addr = vma->vm_start;
-		unsigned long vend = vma->vm_end;
-		bool done = false;
-
-		while (addr < vend && !done) {
-			pgd_t *pgd = pgd_offset(mm, addr);
-			pud_t *pud;
-			pmd_t *pmd;
-			spinlock_t *ptl;
-			unsigned long next;
-
-			if (pgd_none(*pgd)) {
-				addr = pgd_addr_end(addr, vend);
-				continue;
-			}
-			pud = pud_offset(pgd, addr);
-			if (pud_none(*pud) || pud_bad(*pud)) {
-				addr = pud_addr_end(addr, vend);
-				continue;
-			}
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE_PUD
-			if (pud_trans_huge(*pud)) {
-				addr = pud_addr_end(addr, vend);
-				continue;
-			}
-#endif
-			pmd = pmd_offset(pud, addr);
-			next = pmd_addr_end(addr, vend);
-
-			/*
-			 * Lock first, then classify: a concurrent fault
-			 * in this mm (also under mmap_read_lock) can
-			 * install or split a huge PMD between a lockless
-			 * check and pte_offset_map_lock(), which would
-			 * then walk garbage as if it were a PTE table.
-			 */
-			ptl = pmd_lock(mm, pmd);
-			if (pmd_none(*pmd) || pmd_bad(*pmd) ||
-			    pmd_devmap(*pmd)) {
-				spin_unlock(ptl);
-				addr = next;
-				continue;
-			}
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-			if (pmd_trans_huge(*pmd)) {
-				if (pmd_young(*pmd))
-					hot += HPAGE_PMD_NR;
-				examined += HPAGE_PMD_NR;
-				spin_unlock(ptl);
-				cond_resched();
-				addr = next;
-				if (examined >= limit)
-					done = true;
-				continue;
-			}
-#endif
-			{
-				pte_t *pte, *orig_pte;
-				unsigned long cur;
-
-				orig_pte = pte = pte_offset_map(pmd, addr);
-				for (cur = addr; cur < next;
-				     cur += PAGE_SIZE, pte++) {
-					pte_t ptent = *pte;
-
-					if (!pte_present(ptent) ||
-					    pte_special(ptent))
-						continue;
-					examined++;
-					if (pte_young(ptent))
-						hot++;
-					if (examined >= limit) {
-						done = true;
-						break;
-					}
-					/*
-					 * Decisive early stop: once enough
-					 * pages were sampled and the hot
-					 * ratio is clearly low or high, the
-					 * scaled estimate below is plenty
-					 * for ordering purposes.
-					 */
-					if (examined >= SLMK_SAMPLE_EARLY_PAGES &&
-					    (hot * 4 < examined ||
-					     hot * 2 > examined)) {
-						done = true;
-						break;
-					}
-				}
-				pte_unmap(orig_pte);
-				spin_unlock(ptl);
-				addr = next;
-				cond_resched();
-			}
-		}
-		if (vma_locked)
+#ifdef CONFIG_PER_VMA_LOCK
+		vma = lock_vma_under_rcu(mm, addr);
+		if (vma) {
+			vend = vma->vm_end;
+			mm_hot_walk_vma(mm, vma, &hot, &examined, limit,
+					&done);
 			vma_end_read(vma);
-		cond_resched();
-		if (done)
+			addr = vend;
+			cond_resched();
+			continue;
+		}
+#endif
+		mmap_read_lock(mm);
+		vma = find_vma(mm, addr);
+		if (!vma) {
+			mmap_read_unlock(mm);
 			break;
+		}
+		vend = vma->vm_end;
+		mm_hot_walk_vma(mm, vma, &hot, &examined, limit, &done);
+		addr = vend;
+		mmap_read_unlock(mm);
+		cond_resched();
 	}
-
-	mmap_read_unlock(mm);
 
 	if (*budget > examined)
 		*budget -= examined;
