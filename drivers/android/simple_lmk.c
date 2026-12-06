@@ -132,9 +132,11 @@ static unsigned long get_total_mm_pages(struct mm_struct *mm)
 #define SLMK_SAMPLE_EARLY_PAGES 8192UL
 
 static unsigned long mm_hot_pages(struct mm_struct *mm,
-				  unsigned long total_size)
+				  unsigned long total_size,
+				  unsigned long *budget)
 {
 	unsigned long hot = 0, examined = 0;
+	unsigned long limit = min(SLMK_SAMPLE_MAX_PAGES, *budget);
 	struct vm_area_struct *vma;
 	VMA_ITERATOR(vmi, mm, 0);
 
@@ -181,7 +183,7 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 				spin_unlock(ptl);
 				cond_resched();
 				addr = pmd_addr_end(addr, vend);
-				if (examined >= SLMK_SAMPLE_MAX_PAGES)
+				if (examined >= limit)
 					done = true;
 				continue;
 			}
@@ -208,7 +210,7 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 					examined++;
 					if (pte_young(ptent))
 						hot++;
-					if (examined >= SLMK_SAMPLE_MAX_PAGES) {
+					if (examined >= limit) {
 						done = true;
 						break;
 					}
@@ -240,14 +242,22 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 
 	mmap_read_unlock(mm);
 
+	if (*budget > examined)
+		*budget -= examined;
+	else
+		*budget = 0;
+
 	if (!examined || !total_size)
 		return 0;
 	hot = hot * total_size / examined;
 	return min(hot, total_size);
 }
 
-/* Bound the total sampling work per reclaim pass */
-#define SLMK_MAX_SAMPLES 16
+/* Bound the total sampling work per reclaim pass: at most this many
+ * candidates, and at most this many present pages examined across
+ * all of them (the per-mm cap is SLMK_SAMPLE_MAX_PAGES). */
+#define SLMK_MAX_SAMPLES 8
+#define SLMK_SAMPLE_PASS_MAX_PAGES (64UL << 10)
 
 /* 12.5% of RAM still free means the burst already recovered */
 static bool mem_low(long avail, unsigned long total)
@@ -392,6 +402,7 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 	{
 		int sampled = 0;
 		int vi;
+		unsigned long sweep_budget = SLMK_SAMPLE_PASS_MAX_PAGES;
 
 		for (vi = 0; vi < *vindex; vi++) {
 			struct victim_info *victim = &victims[vi];
@@ -399,13 +410,18 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 			struct task_struct *relocked;
 			unsigned long hot;
 
-			if (sampled >= SLMK_MAX_SAMPLES)
+			/*
+			 * Skip sampling entirely on critical escalation
+			 * (floor 0): latency matters most then, and the
+			 * plain adj/size order is the fastest sane choice.
+			 */
+			if (sampled >= SLMK_MAX_SAMPLES || min_adj_floor == 0)
 				break;
 			if (!mmget_not_zero(victim->mm))
 				continue;
 			get_task_struct(vtsk);
 			task_unlock(vtsk);
-			hot = mm_hot_pages(victim->mm, victim->size);
+			hot = mm_hot_pages(victim->mm, victim->size, &sweep_budget);
 			mmput(victim->mm);
 			sampled++;
 			relocked = find_lock_task_mm(vtsk);
@@ -636,9 +652,12 @@ static int simple_lmk_reclaim_thread(void *data)
 		 * whole shortfall and we are not critical, let kswapd swap
 		 * pages out instead of killing. Capped so a full swap, a
 		 * swapin storm, or unswappable pressure still falls
-		 * through to killing instead of livelocking.
+		 * through to killing instead of livelocking. Direct
+		 * reclaim stalls skip the deferral: the allocating thread
+		 * is already stalled (app launch, recents), so swapping
+		 * out first only extends its stall -- kill promptly.
 		 */
-		if (!critical && swap_defer_streak < SWAP_DEFER_MAX &&
+		if (!critical && !direct && swap_defer_streak < SWAP_DEFER_MAX &&
 		    get_nr_swap_pages() > target) {
 			swap_defer_streak++;
 			continue;
