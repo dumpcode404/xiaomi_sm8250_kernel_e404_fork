@@ -171,6 +171,7 @@ static atomic_t hint_direct = ATOMIC_INIT(0);
 static atomic_t init_done = ATOMIC_INIT(0);
 static unsigned long last_kill_jiffies;
 static unsigned long no_kill_until;
+static int no_kill_streak;
 static int suppressed_streak;
 static int episode_kills;
 /* Consecutive passes where killing was deferred to swap instead */
@@ -828,9 +829,21 @@ static int simple_lmk_reclaim_thread(void *data)
 		if (scan_and_kill(target, floor)) {
 			last_kill_jiffies = jiffies;
 			episode_kills++;
+			no_kill_streak = 0;
 		} else {
-			no_kill_until = jiffies +
-				msecs_to_jiffies(SLMK_NO_KILL_BACKOFF_MSEC);
+			/*
+			 * Exponential backoff for consecutive empty scans:
+			 * 100, 200, 400, 800 ms (capped). Under sustained
+			 * pressure with only protected processes left, this
+			 * keeps rescans (and the ratelimited log line) at
+			 * most ~1/sec instead of every 100 ms forever.
+			 */
+			unsigned long backoff_ms = SLMK_NO_KILL_BACKOFF_MSEC <<
+				min(no_kill_streak, 3);
+
+			no_kill_until = jiffies + msecs_to_jiffies(backoff_ms);
+			if (no_kill_streak < 10)
+				no_kill_streak++;
 		}
 	}
 
