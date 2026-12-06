@@ -2575,7 +2575,7 @@ void __ksm_exit(struct mm_struct *mm)
 	}
 }
 
-static bool page_anon_rmap_compatible(const struct page *page,
+static bool page_anon_rmap_compatible(struct page *page,
 		struct vm_area_struct *vma, unsigned long addr)
 {
 	const struct anon_vma *anon_vma = page_anon_vma(page);
