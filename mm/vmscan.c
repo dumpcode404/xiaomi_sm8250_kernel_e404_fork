@@ -1775,6 +1775,7 @@ static unsigned long isolate_lru_pages(unsigned long nr_to_scan,
 	unsigned long nr_skipped[MAX_NR_ZONES] = { 0, };
 	unsigned long skipped = 0;
 	unsigned long scan, total_scan, nr_pages;
+	unsigned long max_nr_skipped = 0;
 	LIST_HEAD(pages_skipped);
 
 	scan = 0;
@@ -1790,9 +1791,12 @@ static unsigned long isolate_lru_pages(unsigned long nr_to_scan,
 
 		VM_BUG_ON_PAGE(!PageLRU(&folio->page), &folio->page);
 
-		if (page_zonenum(&folio->page) > sc->reclaim_idx) {
+		/* Using max_nr_skipped to prevent hard LOCKUP*/
+		if (max_nr_skipped < SWAP_CLUSTER_MAX_SKIPPED &&
+		    (page_zonenum(&folio->page) > sc->reclaim_idx)) {
 			list_move(&folio->page.lru, &pages_skipped);
 			nr_skipped[page_zonenum(&folio->page)]++;
+			max_nr_skipped++;
 			continue;
 		}
 
