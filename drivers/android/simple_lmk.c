@@ -37,6 +37,9 @@
 /* Max consecutive passes deferred to swap before killing anyway */
 #define SWAP_DEFER_MAX 3
 
+/* Quiet period after a pass that found no victims (see reclaim thread) */
+#define SLMK_NO_KILL_BACKOFF_MSEC 100
+
 /* Timeout in jiffies for each reclaim */
 #define RECLAIM_EXPIRES msecs_to_jiffies(CONFIG_ANDROID_SIMPLE_LMK_TIMEOUT_MSEC)
 
@@ -167,6 +170,7 @@ static atomic_t hint_order = ATOMIC_INIT(0);
 static atomic_t hint_direct = ATOMIC_INIT(0);
 static atomic_t init_done = ATOMIC_INIT(0);
 static unsigned long last_kill_jiffies;
+static unsigned long no_kill_until;
 static int suppressed_streak;
 static int episode_kills;
 /* Consecutive passes where killing was deferred to swap instead */
@@ -601,7 +605,7 @@ static void set_task_rt_prio(struct task_struct *tsk, int priority)
 	sched_setscheduler_nocheck(tsk, SCHED_RR, &rt_prio);
 }
 
-static void scan_and_kill(unsigned long target_pages, short min_adj_floor)
+static int scan_and_kill(unsigned long target_pages, short min_adj_floor)
 {
 	int i, nr_to_kill, nr_found = 0;
 
@@ -617,7 +621,7 @@ static void scan_and_kill(unsigned long target_pages, short min_adj_floor)
 	find_victims(&nr_found, target_pages, min_adj_floor);
 	if (unlikely(!nr_found)) {
 		pr_err_ratelimited("No processes available to kill!\n");
-		return;
+		return 0;
 	}
 
 	/*
@@ -716,6 +720,8 @@ static void scan_and_kill(unsigned long target_pages, short min_adj_floor)
 	reclaim_active = false;
 	nr_killed = (atomic_t)ATOMIC_INIT(0);
 	write_unlock(&mm_free_lock);
+
+	return nr_found;
 }
 
 static int simple_lmk_reclaim_thread(void *data)
@@ -748,6 +754,17 @@ static int simple_lmk_reclaim_thread(void *data)
 			swap_defer_streak = 0;
 			continue;
 		}
+
+		/*
+		 * Backoff after a pass that found no victims: under
+		 * sustained pressure the hook re-latches needs_reclaim
+		 * immediately, and without this the thread rescans every
+		 * process every few milliseconds (CPU burn during
+		 * transitions). Critical pressure bypasses the backoff.
+		 */
+		if (!mem_critical(avail, total) &&
+		    time_before(jiffies, no_kill_until))
+			continue;
 
 		critical = mem_critical(avail, total);
 		in_cooldown = CONFIG_ANDROID_SIMPLE_LMK_COOLDOWN_MSEC > 0 &&
@@ -809,9 +826,13 @@ static int simple_lmk_reclaim_thread(void *data)
 			floor = 0;
 		}
 
-		scan_and_kill(target, floor);
-		last_kill_jiffies = jiffies;
-		episode_kills++;
+		if (scan_and_kill(target, floor)) {
+			last_kill_jiffies = jiffies;
+			episode_kills++;
+		} else {
+			no_kill_until = jiffies +
+				msecs_to_jiffies(SLMK_NO_KILL_BACKOFF_MSEC);
+		}
 	}
 
 	return 0;
