@@ -46,6 +46,7 @@ struct victim_info {
 	unsigned long size;
 	/* Pages not recently referenced (size minus sampled hot pages) */
 	unsigned long cold_size;
+	short adj;
 };
 
 static struct victim_info victims[MAX_VICTIMS] __cacheline_aligned_in_smp;
@@ -77,13 +78,15 @@ static int victim_cmp(const void *lhs_ptr, const void *rhs_ptr)
 	return rhs->size - lhs->size;
 }
 
-/* Within one adj tier, prefer killing the process with the most cold
- * (not recently referenced) pages; fall back to total size on ties. */
-static int victim_cmp_cold(const void *lhs_ptr, const void *rhs_ptr)
+/* Strict adj order first; within a tier, the process with the most
+ * cold (not recently referenced) pages goes first. */
+static int victim_cmp_adj_cold(const void *lhs_ptr, const void *rhs_ptr)
 {
 	const struct victim_info *lhs = (typeof(lhs))lhs_ptr;
 	const struct victim_info *rhs = (typeof(rhs))rhs_ptr;
 
+	if (lhs->adj != rhs->adj)
+		return rhs->adj - lhs->adj;
 	if (rhs->cold_size != lhs->cold_size)
 		return rhs->cold_size - lhs->cold_size;
 	return rhs->size - lhs->size;
@@ -110,19 +113,20 @@ static unsigned long get_total_mm_pages(struct mm_struct *mm)
 
 /*
  * MGLRU-style aging sweep over @mm: count present pages with the young
- * bit set and clear the bit, so pages still cold at the next pass are
- * the truly idle ones. Returns an estimate of hot pages scaled to
- * @total_size (the sum of the mm counters), or 0 if sampling is not
- * possible right now.
+ * bit set. Returns an estimate of hot pages scaled to @total_size
+ * (the sum of the mm counters).
  *
- * The caller runs under rcu_read_lock(), so this must never sleep:
- * the mmap lock and the per-VMA locks are only trylocked, and there
- * is no cond_resched(). The walk is bounded both per-mm (examined
- * present pages, with an adaptive early stop once the hot ratio is
- * decisive) and by the caller's candidate budget, so the RCU hold
- * stays in the same order of magnitude as the surrounding task scan.
- * Clearing young bits under the per-PMD ptl mirrors the pattern in
- * mm/madvise.c; on arm64 the clear itself is a cmpxchg either way.
+ * Read-only on purpose: the young bits are not cleared, so the sweep
+ * cannot make freshly launched apps look cold to reclaim (which
+ * would bounce their pages out and refault them during launch).
+ * The caller must guarantee @mm stays alive (mmget) and must NOT
+ * hold rcu_read_lock(): the walk takes mmap_read_lock() and may
+ * block, and cond_resched()s between PMDs/VMAs so it never stalls a
+ * CPU the way the in-RCU version did. Per-VMA locking
+ * (vma_start_read/vma_end_read) and the per-PMD ptl mirror the
+ * patterns in mm/madvise.c. Work is bounded per-mm (examined present
+ * pages, adaptive early stop once the hot ratio is decisive) and by
+ * the caller's candidate budget.
  */
 #define SLMK_SAMPLE_MAX_PAGES (256UL << 10)
 #define SLMK_SAMPLE_EARLY_PAGES 8192UL
@@ -134,8 +138,7 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 	struct vm_area_struct *vma;
 	VMA_ITERATOR(vmi, mm, 0);
 
-	if (!down_read_trylock(&mm->mmap_sem))
-		return 0;
+	mmap_read_lock(mm);
 
 	for_each_vma(vmi, vma) {
 		bool vma_locked = vma_start_read(vma);
@@ -172,12 +175,11 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 			if (pmd_trans_huge(*pmd)) {
 				spinlock_t *ptl = pmd_lock(mm, pmd);
 
-				if (pmd_young(*pmd)) {
+				if (pmd_young(*pmd))
 					hot += HPAGE_PMD_NR;
-					pmdp_test_and_clear_young(vma, addr, pmd);
-				}
 				examined += HPAGE_PMD_NR;
 				spin_unlock(ptl);
+				cond_resched();
 				addr = pmd_addr_end(addr, vend);
 				if (examined >= SLMK_SAMPLE_MAX_PAGES)
 					done = true;
@@ -204,10 +206,8 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 					    pte_special(ptent))
 						continue;
 					examined++;
-					if (pte_young(ptent)) {
+					if (pte_young(ptent))
 						hot++;
-						ptep_test_and_clear_young(vma, cur, pte);
-					}
 					if (examined >= SLMK_SAMPLE_MAX_PAGES) {
 						done = true;
 						break;
@@ -228,15 +228,17 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 				}
 				pte_unmap_unlock(orig_pte, ptl);
 				addr = next;
+				cond_resched();
 			}
 		}
 		if (vma_locked)
 			vma_end_read(vma);
+		cond_resched();
 		if (done)
 			break;
 	}
 
-	up_read(&mm->mmap_sem);
+	mmap_read_unlock(mm);
 
 	if (!examined || !total_size)
 		return 0;
@@ -289,7 +291,6 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 {
 	short i, min_adj = SHRT_MAX, max_adj = 0;
 	unsigned long pages_found = 0;
-	int sampled = 0;
 	struct task_struct *tsk;
 
 	rcu_read_lock();
@@ -338,27 +339,6 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 		old_vindex = *vindex;
 		do {
 			struct task_struct *vtsk;
-			struct mm_struct *mm;
-			unsigned long hot = 0, total = 0;
-
-			/*
-			 * Aging sweep before taking the task lock: count
-			 * recently referenced pages so victims within a tier
-			 * can be ordered by cold size (like MGLRU's oldest
-			 * generation first) instead of raw RSS size. The mm
-			 * is pinned with get_task_mm()/mmput() and dropped
-			 * again before find_lock_task_mm(), so the locking
-			 * contract for the victims array is unchanged.
-			 */
-			mm = get_task_mm(tsk);
-			if (mm) {
-				total = get_total_mm_pages(mm);
-				if (sampled < SLMK_MAX_SAMPLES) {
-					hot = mm_hot_pages(mm, total);
-					sampled++;
-				}
-				mmput(mm);
-			}
 
 			vtsk = find_lock_task_mm(tsk);
 			if (!vtsk)
@@ -367,10 +347,9 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 			/* Store this potential victim away for later */
 			victims[*vindex].tsk = vtsk;
 			victims[*vindex].mm = vtsk->mm;
-			victims[*vindex].size = total ? total :
-				get_total_mm_pages(vtsk->mm);
-			victims[*vindex].cold_size = victims[*vindex].size > hot ?
-				victims[*vindex].size - hot : 0;
+			victims[*vindex].size = get_total_mm_pages(vtsk->mm);
+			victims[*vindex].cold_size = victims[*vindex].size;
+			victims[*vindex].adj = i;
 
 			/* Count the number of pages that have been found */
 			pages_found += victims[*vindex].size;
@@ -384,15 +363,6 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 		if (*vindex == old_vindex)
 			continue;
 
-		/*
-		 * Sort the victims in descending order of cold size to
-		 * prioritize killing the ones with the most idle memory
-		 * first. Target accounting still uses total size, and the
-		 * strict adj ordering across tiers is unchanged.
-		 */
-		sort(&victims[old_vindex], *vindex - old_vindex,
-		     sizeof(*victims), victim_cmp_cold, victim_swap);
-
 		/* Stop when we are out of space or have enough pages found */
 		if (*vindex == MAX_VICTIMS || pages_found >= target_pages) {
 			/* Zero out any remaining buckets we didn't touch */
@@ -404,6 +374,61 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 	}
 	rcu_read_unlock();
 
+	/*
+	 * Aging samples, phase 2. The collection above ran under
+	 * rcu_read_lock(), which on PREEMPT kernels is a
+	 * preempt-disable section: a PTE sweep there stalls the whole
+	 * CPU for its duration (visible as stutter on app launch and
+	 * in recents, which is exactly when reclaim is struggling).
+	 * Sample here instead, with no RCU held: every collected victim
+	 * still holds its task lock from phase 1, so temporarily drop
+	 * it per victim (task pinned with get_task_struct(), mm pinned
+	 * with mmget_not_zero()) to take mmap_read_lock() and walk,
+	 * then relock. Victims that exited meanwhile are marked dead
+	 * (tsk == NULL) and compacted out in process_victims().
+	 * cold_size defaults to total size for unsampled victims, i.e.
+	 * the previous ordering for them.
+	 */
+	{
+		int sampled = 0;
+		int vi;
+
+		for (vi = 0; vi < *vindex; vi++) {
+			struct victim_info *victim = &victims[vi];
+			struct task_struct *vtsk = victim->tsk;
+			struct task_struct *relocked;
+			unsigned long hot;
+
+			if (sampled >= SLMK_MAX_SAMPLES)
+				break;
+			if (!mmget_not_zero(victim->mm))
+				continue;
+			get_task_struct(vtsk);
+			task_unlock(vtsk);
+			hot = mm_hot_pages(victim->mm, victim->size);
+			mmput(victim->mm);
+			sampled++;
+			relocked = find_lock_task_mm(vtsk);
+			put_task_struct(vtsk);
+			if (!relocked) {
+				victim->tsk = NULL;
+				victim->mm = NULL;
+				victim->size = 0;
+				victim->cold_size = 0;
+				victim->adj = SHRT_MIN;
+				continue;
+			}
+			victim->tsk = relocked;
+			victim->mm = relocked->mm;
+			victim->cold_size = victim->size > hot ?
+				victim->size - hot : 0;
+		}
+
+		/* Strict adj order first, then cold size within a tier */
+		sort(victims, *vindex, sizeof(*victims),
+		     victim_cmp_adj_cold, victim_swap);
+	}
+
 	return pages_found;
 }
 
@@ -414,18 +439,22 @@ static int process_victims(int vlen, unsigned long target_pages)
 
 	/*
 	 * Calculate the number of tasks that need to be killed and quickly
-	 * release the references to those that'll live.
+	 * release the references to those that'll live. Victims marked
+	 * dead while sampling (tsk == NULL) are compacted out.
 	 */
 	for (i = 0; i < vlen; i++) {
-		struct victim_info *victim = &victims[i];
-		struct task_struct *vtsk = victim->tsk;
+		struct victim_info victim = victims[i];
+		struct task_struct *vtsk = victim.tsk;
+
+		if (!vtsk)
+			continue;
 
 		/* The victim's mm lock is taken in find_victims; release it */
 		if (pages_found >= target_pages) {
 			task_unlock(vtsk);
 		} else {
-			pages_found += victim->size;
-			nr_to_kill++;
+			victims[nr_to_kill++] = victim;
+			pages_found += victim.size;
 		}
 	}
 
