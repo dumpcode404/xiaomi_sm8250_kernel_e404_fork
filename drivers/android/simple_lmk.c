@@ -21,7 +21,7 @@
 #define MIN_FREE_PAGES (CONFIG_ANDROID_SIMPLE_LMK_MINFREE * SZ_1M / PAGE_SIZE)
 
 /* Upper bound for a single adaptive reclaim so one burst is covered at once */
-#define MAX_FREE_PAGES ((512UL * SZ_1M) / PAGE_SIZE)
+#define MAX_FREE_PAGES ((256UL * SZ_1M) / PAGE_SIZE)
 
 /* Quiet period between order-0 reclaim passes; bypassed when critical */
 #define RECLAIM_COOLDOWN msecs_to_jiffies(CONFIG_ANDROID_SIMPLE_LMK_COOLDOWN_MSEC)
@@ -525,13 +525,7 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 			struct task_struct *relocked;
 			unsigned long hot;
 
-			/*
-			 * Skip sampling entirely on critical escalation
-			 * (floor 0): latency matters most then, and the
-			 * plain adj/size order is the fastest sane choice.
-			 */
-			if (sampled >= SLMK_MAX_SAMPLES || !sweep_budget ||
-			    min_adj_floor == 0)
+			if (sampled >= SLMK_MAX_SAMPLES || !sweep_budget)
 				break;
 			if (!mmget_not_zero(victim->mm))
 				continue;
@@ -814,16 +808,21 @@ static int simple_lmk_reclaim_thread(void *data)
 		swap_defer_streak = 0;
 
 		/*
-		 * Escalate below PROTECT_ADJ only when truly critical.
-		 * Costly-order and repeat-episode pressure is handled by
-		 * the normal cached-tier kills; dropping the floor to 0
-		 * on those would kill in-use (adj < 100) processes.
+		 * Escalate below PROTECT_ADJ only when truly critical,
+		 * and even then never below 100: foreground/visible
+		 * processes (adj < 100) are off-limits to SLMK. Device
+		 * evidence (mm-stress run 2) showed floor 0 cascading
+		 * through adj 100/50 down to adj 0, killing the
+		 * foreground app, Termux and the stressor itself while
+		 * the pressure was still survivable by reclaim. If the
+		 * system truly runs out, the kernel OOM killer remains
+		 * the backstop and picks by oom_score, not by ladder.
 		 */
 		if (critical) {
 			pr_info_ratelimited("escalating below adj %d (critical=%d order=%d streak=%d)\n",
 					    PROTECT_ADJ, critical, order,
 					    episode_kills);
-			floor = 0;
+			floor = 100;
 		}
 
 		if (scan_and_kill(target, floor)) {
