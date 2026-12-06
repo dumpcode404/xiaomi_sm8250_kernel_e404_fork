@@ -638,17 +638,23 @@ static int simple_lmk_reclaim_thread(void *data)
 					  last_kill_jiffies + RECLAIM_COOLDOWN);
 
 		/*
-		 * Cooldown only throttles order-0: a high-order allocation
-		 * failing means compaction/fragmentation pressure that file
-		 * reclaim won't relieve by waiting, so it bypasses.
-		 * Critically low memory bypasses too, so a true OOM is
-		 * never delayed by the cooldown.
+		 * Cooldown only throttles kswapd-triggered order-0 passes:
+		 * a high-order allocation failing means
+		 * compaction/fragmentation pressure that file reclaim
+		 * won't relieve by waiting, so it bypasses. Critically
+		 * low memory bypasses too, so a true OOM is never delayed
+		 * by the cooldown.
 		 *
-		 * Direct stalls get less grace than kswapd background;
-		 * sustained pressure forces a kill below.
+		 * Direct stalls bypass the cooldown entirely (effective
+		 * value 0 on that path): the stalled thread is an app
+		 * waiting on allocation (launch, recents), and holding
+		 * the kill for up to RECLAIM_COOLDOWN is felt directly as
+		 * micro-stutter. Background kswapd passes keep the full
+		 * cooldown, which is what prevents back-to-back passes
+		 * from walking down the adj ladder during bursts.
 		 */
-		if (in_cooldown && order == 0 && !critical &&
-		    ++suppressed_streak < (direct ? 2 : 3))
+		if (!direct && in_cooldown && order == 0 && !critical &&
+		    ++suppressed_streak < 3)
 			continue;
 		suppressed_streak = 0;
 
