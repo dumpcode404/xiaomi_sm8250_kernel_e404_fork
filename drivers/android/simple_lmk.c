@@ -450,7 +450,7 @@ static unsigned long kill_target(long avail, unsigned long total)
 }
 
 static unsigned long find_victims(int *vindex, unsigned long target_pages,
-				  short min_adj_floor)
+				  short min_adj_floor, bool direct)
 {
 	short i, min_adj = SHRT_MAX, max_adj = 0;
 	unsigned long pages_found = 0;
@@ -552,6 +552,12 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 	 * (tsk == NULL) and compacted out in process_victims().
 	 * cold_size defaults to total size for unsampled victims, i.e.
 	 * the previous ordering for them.
+	 *
+	 * Direct-triggered passes skip sampling entirely: a thread is
+	 * stalled in direct reclaim right now (app launch, image
+	 * decode, recents), so ordering finesse must not delay the
+	 * kill. Sampling only runs on kswapd-triggered passes, where
+	 * latency is not on the critical path.
 	 */
 	{
 		int sampled = 0;
@@ -564,7 +570,8 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 			struct task_struct *relocked;
 			unsigned long hot;
 
-			if (sampled >= SLMK_MAX_SAMPLES || !sweep_budget)
+			if (direct || sampled >= SLMK_MAX_SAMPLES ||
+			    !sweep_budget)
 				break;
 			if (!mmget_not_zero(victim->mm))
 				continue;
@@ -638,7 +645,8 @@ static void set_task_rt_prio(struct task_struct *tsk, int priority)
 	sched_setscheduler_nocheck(tsk, SCHED_RR, &rt_prio);
 }
 
-static int scan_and_kill(unsigned long target_pages, short min_adj_floor)
+static int scan_and_kill(unsigned long target_pages, short min_adj_floor,
+			 bool direct)
 {
 	int i, nr_to_kill, nr_found = 0;
 	static bool empty_warned;
@@ -652,7 +660,7 @@ static int scan_and_kill(unsigned long target_pages, short min_adj_floor)
 	write_unlock(&mm_free_lock);
 
 	/* Populate the victims array with tasks sorted by adj and then size */
-	find_victims(&nr_found, target_pages, min_adj_floor);
+	find_victims(&nr_found, target_pages, min_adj_floor, direct);
 	if (unlikely(!nr_found)) {
 		/*
 		 * Print once per empty episode, not per scan: under
@@ -877,7 +885,7 @@ static int simple_lmk_reclaim_thread(void *data)
 			floor = 100;
 		}
 
-		if (scan_and_kill(target, floor)) {
+		if (scan_and_kill(target, floor, direct)) {
 			last_kill_jiffies = jiffies;
 			episode_kills++;
 			no_kill_streak = 0;
