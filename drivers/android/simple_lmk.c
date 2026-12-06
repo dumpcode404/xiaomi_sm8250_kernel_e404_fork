@@ -152,13 +152,15 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 			pgd_t *pgd = pgd_offset(mm, addr);
 			pud_t *pud;
 			pmd_t *pmd;
+			spinlock_t *ptl;
+			unsigned long next;
 
 			if (pgd_none(*pgd)) {
 				addr = pgd_addr_end(addr, vend);
 				continue;
 			}
 			pud = pud_offset(pgd, addr);
-			if (pud_none(*pud)) {
+			if (pud_none(*pud) || pud_bad(*pud)) {
 				addr = pud_addr_end(addr, vend);
 				continue;
 			}
@@ -169,37 +171,40 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 			}
 #endif
 			pmd = pmd_offset(pud, addr);
-			if (pmd_none(*pmd) || pmd_bad(*pmd)) {
-				addr = pmd_addr_end(addr, vend);
+			next = pmd_addr_end(addr, vend);
+
+			/*
+			 * Lock first, then classify: a concurrent fault
+			 * in this mm (also under mmap_read_lock) can
+			 * install or split a huge PMD between a lockless
+			 * check and pte_offset_map_lock(), which would
+			 * then walk garbage as if it were a PTE table.
+			 */
+			ptl = pmd_lock(mm, pmd);
+			if (pmd_none(*pmd) || pmd_bad(*pmd) ||
+			    pmd_devmap(*pmd)) {
+				spin_unlock(ptl);
+				addr = next;
 				continue;
 			}
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 			if (pmd_trans_huge(*pmd)) {
-				spinlock_t *ptl = pmd_lock(mm, pmd);
-
 				if (pmd_young(*pmd))
 					hot += HPAGE_PMD_NR;
 				examined += HPAGE_PMD_NR;
 				spin_unlock(ptl);
 				cond_resched();
-				addr = pmd_addr_end(addr, vend);
+				addr = next;
 				if (examined >= limit)
 					done = true;
 				continue;
 			}
 #endif
-			if (pmd_devmap(*pmd)) {
-				addr = pmd_addr_end(addr, vend);
-				continue;
-			}
 			{
-				unsigned long next = pmd_addr_end(addr, vend);
-				spinlock_t *ptl;
 				pte_t *pte, *orig_pte;
 				unsigned long cur;
 
-				orig_pte = pte = pte_offset_map_lock(mm, pmd,
-								     addr, &ptl);
+				orig_pte = pte = pte_offset_map(pmd, addr);
 				for (cur = addr; cur < next;
 				     cur += PAGE_SIZE, pte++) {
 					pte_t ptent = *pte;
@@ -228,7 +233,8 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 						break;
 					}
 				}
-				pte_unmap_unlock(orig_pte, ptl);
+				pte_unmap(orig_pte);
+				spin_unlock(ptl);
 				addr = next;
 				cond_resched();
 			}
@@ -415,7 +421,8 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 			 * (floor 0): latency matters most then, and the
 			 * plain adj/size order is the fastest sane choice.
 			 */
-			if (sampled >= SLMK_MAX_SAMPLES || min_adj_floor == 0)
+			if (sampled >= SLMK_MAX_SAMPLES || !sweep_budget ||
+			    min_adj_floor == 0)
 				break;
 			if (!mmget_not_zero(victim->mm))
 				continue;
@@ -620,6 +627,7 @@ static int simple_lmk_reclaim_thread(void *data)
 		if (!mem_low(avail, total)) {
 			suppressed_streak = 0;
 			episode_kills = 0;
+			swap_defer_streak = 0;
 			continue;
 		}
 
