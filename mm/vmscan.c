@@ -6055,7 +6055,8 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 	} while (should_continue_reclaim(pgdat, sc->nr_reclaimed - nr_reclaimed,
 					 sc->nr_scanned - nr_scanned, sc));
 
-	if (sc->priority < DEF_PRIORITY / 2)
+	/* Wake SLMK earlier in the reclaim episode (stub no-op without SLMK) */
+	if (sc->priority < (DEF_PRIORITY * 3) / 4)
 		simple_lmk_reclaim_needed(sc->order, !current_is_kswapd());
 
 	/*
