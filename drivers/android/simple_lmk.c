@@ -603,6 +603,7 @@ static void set_task_rt_prio(struct task_struct *tsk, int priority)
 static int scan_and_kill(unsigned long target_pages, short min_adj_floor)
 {
 	int i, nr_to_kill, nr_found = 0;
+	static bool empty_warned;
 
 	/*
 	 * Reset nr_victims so the reaper thread and simple_lmk_mm_freed() are
@@ -615,9 +616,21 @@ static int scan_and_kill(unsigned long target_pages, short min_adj_floor)
 	/* Populate the victims array with tasks sorted by adj and then size */
 	find_victims(&nr_found, target_pages, min_adj_floor);
 	if (unlikely(!nr_found)) {
-		pr_err_ratelimited("No processes available to kill!\n");
+		/*
+		 * Print once per empty episode, not per scan: under
+		 * sustained pressure with only protected processes left,
+		 * scans keep running at the backoff cadence and a
+		 * per-scan print is pure log spam. scan_and_kill() is
+		 * only called from the reclaim thread, so a plain static
+		 * flag is sufficient (reset on the next productive pass).
+		 */
+		if (!empty_warned) {
+			pr_err_ratelimited("No processes available to kill!\n");
+			empty_warned = true;
+		}
 		return 0;
 	}
+	empty_warned = false;
 
 	/*
 	 * Keep strict adj ordering: kill the prefix needed to cover the
