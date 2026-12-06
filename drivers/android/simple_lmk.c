@@ -44,6 +44,8 @@ struct victim_info {
 	struct task_struct *tsk;
 	struct mm_struct *mm;
 	unsigned long size;
+	/* Pages not recently referenced (size minus sampled hot pages) */
+	unsigned long cold_size;
 };
 
 static struct victim_info victims[MAX_VICTIMS] __cacheline_aligned_in_smp;
@@ -75,6 +77,18 @@ static int victim_cmp(const void *lhs_ptr, const void *rhs_ptr)
 	return rhs->size - lhs->size;
 }
 
+/* Within one adj tier, prefer killing the process with the most cold
+ * (not recently referenced) pages; fall back to total size on ties. */
+static int victim_cmp_cold(const void *lhs_ptr, const void *rhs_ptr)
+{
+	const struct victim_info *lhs = (typeof(lhs))lhs_ptr;
+	const struct victim_info *rhs = (typeof(rhs))rhs_ptr;
+
+	if (rhs->cold_size != lhs->cold_size)
+		return rhs->cold_size - lhs->cold_size;
+	return rhs->size - lhs->size;
+}
+
 static void victim_swap(void *lhs_ptr, void *rhs_ptr, int size)
 {
 	struct victim_info *lhs = (typeof(lhs))lhs_ptr;
@@ -93,6 +107,144 @@ static unsigned long get_total_mm_pages(struct mm_struct *mm)
 
 	return pages;
 }
+
+/*
+ * MGLRU-style aging sweep over @mm: count present pages with the young
+ * bit set and clear the bit, so pages still cold at the next pass are
+ * the truly idle ones. Returns an estimate of hot pages scaled to
+ * @total_size (the sum of the mm counters), or 0 if sampling is not
+ * possible right now.
+ *
+ * The caller runs under rcu_read_lock(), so this must never sleep:
+ * the mmap lock and the per-VMA locks are only trylocked, and there
+ * is no cond_resched(). The walk is bounded both per-mm (examined
+ * present pages, with an adaptive early stop once the hot ratio is
+ * decisive) and by the caller's candidate budget, so the RCU hold
+ * stays in the same order of magnitude as the surrounding task scan.
+ * Clearing young bits under the per-PMD ptl mirrors the pattern in
+ * mm/madvise.c; on arm64 the clear itself is a cmpxchg either way.
+ */
+#define SLMK_SAMPLE_MAX_PAGES (256UL << 10)
+#define SLMK_SAMPLE_EARLY_PAGES 8192UL
+
+static unsigned long mm_hot_pages(struct mm_struct *mm,
+				  unsigned long total_size)
+{
+	unsigned long hot = 0, examined = 0;
+	struct vm_area_struct *vma;
+
+	if (!down_read_trylock(&mm->mmap_sem))
+		return 0;
+
+	for (vma = mm->mmap; vma; vma = vma->vm_next) {
+		bool vma_locked = vma_start_read(vma);
+		unsigned long addr = vma->vm_start;
+		unsigned long vend = vma->vm_end;
+		bool done = false;
+
+		while (addr < vend && !done) {
+			pgd_t *pgd = pgd_offset(mm, addr);
+			pud_t *pud;
+			pmd_t *pmd;
+
+			if (pgd_none(*pgd)) {
+				addr = pgd_addr_end(addr, vend);
+				continue;
+			}
+			pud = pud_offset(pgd, addr);
+			if (pud_none(*pud)) {
+				addr = pud_addr_end(addr, vend);
+				continue;
+			}
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE_PUD
+			if (pud_trans_huge(*pud)) {
+				addr = pud_addr_end(addr, vend);
+				continue;
+			}
+#endif
+			pmd = pmd_offset(pud, addr);
+			if (pmd_none(*pmd) || pmd_bad(*pmd)) {
+				addr = pmd_addr_end(addr, vend);
+				continue;
+			}
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+			if (pmd_trans_huge(*pmd)) {
+				spinlock_t *ptl = pmd_lock(mm, pmd);
+
+				if (pmd_young(*pmd)) {
+					hot += HPAGE_PMD_NR;
+					pmdp_test_and_clear_young(vma, addr, pmd);
+				}
+				examined += HPAGE_PMD_NR;
+				spin_unlock(ptl);
+				addr = pmd_addr_end(addr, vend);
+				if (examined >= SLMK_SAMPLE_MAX_PAGES)
+					done = true;
+				continue;
+			}
+#endif
+			if (pmd_devmap(*pmd)) {
+				addr = pmd_addr_end(addr, vend);
+				continue;
+			}
+			{
+				unsigned long next = pmd_addr_end(addr, vend);
+				spinlock_t *ptl;
+				pte_t *pte, *orig_pte;
+				unsigned long cur;
+
+				orig_pte = pte = pte_offset_map_lock(mm, pmd,
+								     addr, &ptl);
+				for (cur = addr; cur < next;
+				     cur += PAGE_SIZE, pte++) {
+					pte_t ptent = *pte;
+
+					if (!pte_present(ptent) ||
+					    pte_special(ptent))
+						continue;
+					examined++;
+					if (pte_young(ptent)) {
+						hot++;
+						ptep_test_and_clear_young(vma, cur, pte);
+					}
+					if (examined >= SLMK_SAMPLE_MAX_PAGES) {
+						done = true;
+						break;
+					}
+					/*
+					 * Decisive early stop: once enough
+					 * pages were sampled and the hot
+					 * ratio is clearly low or high, the
+					 * scaled estimate below is plenty
+					 * for ordering purposes.
+					 */
+					if (examined >= SLMK_SAMPLE_EARLY_PAGES &&
+					    (hot * 4 < examined ||
+					     hot * 2 > examined)) {
+						done = true;
+						break;
+					}
+				}
+				pte_unmap_unlock(orig_pte, ptl);
+				addr = next;
+			}
+		}
+		if (vma_locked)
+			vma_end_read(vma);
+		if (done)
+			break;
+	}
+
+	up_read(&mm->mmap_sem);
+
+	if (!examined || !total_size)
+		return 0;
+	hot = hot * total_size / examined;
+	return min(hot, total_size);
+}
+
+/* Bound the total sampling work per reclaim pass */
+#define SLMK_MAX_SAMPLES 16
 
 /* 12.5% of RAM still free means the burst already recovered */
 static bool mem_low(long avail, unsigned long total)
@@ -136,6 +288,7 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 {
 	short i, min_adj = SHRT_MAX, max_adj = 0;
 	unsigned long pages_found = 0;
+	int sampled = 0;
 	struct task_struct *tsk;
 
 	rcu_read_lock();
@@ -184,6 +337,27 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 		old_vindex = *vindex;
 		do {
 			struct task_struct *vtsk;
+			struct mm_struct *mm;
+			unsigned long hot = 0, total = 0;
+
+			/*
+			 * Aging sweep before taking the task lock: count
+			 * recently referenced pages so victims within a tier
+			 * can be ordered by cold size (like MGLRU's oldest
+			 * generation first) instead of raw RSS size. The mm
+			 * is pinned with get_task_mm()/mmput() and dropped
+			 * again before find_lock_task_mm(), so the locking
+			 * contract for the victims array is unchanged.
+			 */
+			mm = get_task_mm(tsk);
+			if (mm) {
+				total = get_total_mm_pages(mm);
+				if (sampled < SLMK_MAX_SAMPLES) {
+					hot = mm_hot_pages(mm, total);
+					sampled++;
+				}
+				mmput(mm);
+			}
 
 			vtsk = find_lock_task_mm(tsk);
 			if (!vtsk)
@@ -192,7 +366,10 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 			/* Store this potential victim away for later */
 			victims[*vindex].tsk = vtsk;
 			victims[*vindex].mm = vtsk->mm;
-			victims[*vindex].size = get_total_mm_pages(vtsk->mm);
+			victims[*vindex].size = total ? total :
+				get_total_mm_pages(vtsk->mm);
+			victims[*vindex].cold_size = victims[*vindex].size > hot ?
+				victims[*vindex].size - hot : 0;
 
 			/* Count the number of pages that have been found */
 			pages_found += victims[*vindex].size;
@@ -207,11 +384,13 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 			continue;
 
 		/*
-		 * Sort the victims in descending order of size to prioritize
-		 * killing the larger ones first.
+		 * Sort the victims in descending order of cold size to
+		 * prioritize killing the ones with the most idle memory
+		 * first. Target accounting still uses total size, and the
+		 * strict adj ordering across tiers is unchanged.
 		 */
 		sort(&victims[old_vindex], *vindex - old_vindex,
-		     sizeof(*victims), victim_cmp, victim_swap);
+		     sizeof(*victims), victim_cmp_cold, victim_swap);
 
 		/* Stop when we are out of space or have enough pages found */
 		if (*vindex == MAX_VICTIMS || pages_found >= target_pages) {
@@ -302,9 +481,10 @@ static void scan_and_kill(unsigned long target_pages, short min_adj_floor)
 		struct task_struct *t, *vtsk = victim->tsk;
 		struct mm_struct *mm = victim->mm;
 
-		pr_info("Killing %s with adj %d to free %lu KiB\n", vtsk->comm,
+		pr_info("Killing %s with adj %d to free %lu KiB (cold %lu KiB)\n", vtsk->comm,
 			vtsk->signal->oom_score_adj,
-			victim->size << (PAGE_SHIFT - 10));
+			victim->size << (PAGE_SHIFT - 10),
+			victim->cold_size << (PAGE_SHIFT - 10));
 
 		/* Make the victim reap anonymous memory first in exit_mmap() */
 		set_bit(MMF_OOM_VICTIM, &mm->flags);
