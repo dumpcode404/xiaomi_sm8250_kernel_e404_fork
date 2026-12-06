@@ -250,7 +250,7 @@ void lru_gen_refault(struct page *page, void *shadow)
 	int memcg_id;
 	bool workingset;
 	unsigned long token;
-	unsigned long min_seq;
+	unsigned long min_seq, max_seq;
 	struct lruvec *lruvec;
 	struct lru_gen_struct *lrugen;
 	struct mem_cgroup *memcg;
@@ -272,8 +272,12 @@ void lru_gen_refault(struct page *page, void *shadow)
 	lrugen = &lruvec->lrugen;
 
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	recent = (token >> LRU_REFS_WIDTH) ==
-		 (min_seq & (EVICTION_MASK >> LRU_REFS_WIDTH));
+	max_seq = READ_ONCE(lrugen->max_seq);
+	max_seq &= EVICTION_MASK >> LRU_REFS_WIDTH;
+
+	recent = (max_seq > (token >> LRU_REFS_WIDTH) ?
+		  max_seq - (token >> LRU_REFS_WIDTH) :
+		  (token >> LRU_REFS_WIDTH) - max_seq) < MAX_NR_GENS;
 
 	/* the page may have migrated to another lruvec since eviction */
 	if (lruvec != mem_cgroup_page_lruvec(page, page_pgdat(page)))
