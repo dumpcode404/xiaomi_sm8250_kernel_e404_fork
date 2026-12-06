@@ -132,11 +132,11 @@ static unsigned long mm_hot_pages(struct mm_struct *mm,
 {
 	unsigned long hot = 0, examined = 0;
 	struct vm_area_struct *vma;
+	VMA_ITERATOR(vmi, mm, 0);
 
 	if (!down_read_trylock(&mm->mmap_sem))
 		return 0;
 
-	VMA_ITERATOR(vmi, mm, 0);
 	for_each_vma(vmi, vma) {
 		bool vma_locked = vma_start_read(vma);
 		unsigned long addr = vma->vm_start;
