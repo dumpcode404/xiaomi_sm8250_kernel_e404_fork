@@ -215,7 +215,7 @@ jobs:
             if [ "${MM:-mglru}" = "slmk" ]; then
               grep -q '^CONFIG_ANDROID_SIMPLE_LMK=y$' out/.config
               grep -q '^CONFIG_ANDROID_SIMPLE_LMK_MINFREE=256$' out/.config
-              grep -q '^CONFIG_ANDROID_SIMPLE_LMK_TIMEOUT_MSEC=100$' out/.config
+              grep -q '^CONFIG_ANDROID_SIMPLE_LMK_TIMEOUT_MSEC=200$' out/.config
               ! grep -q '^CONFIG_MEMCG=y$' out/.config
               ! grep -q '^CONFIG_PSI=y$' out/.config
               ! grep -q '^CONFIG_LRU_GEN=y$' out/.config
