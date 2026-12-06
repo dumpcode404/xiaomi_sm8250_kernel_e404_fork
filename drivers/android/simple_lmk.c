@@ -46,8 +46,110 @@ struct victim_info {
 	unsigned long size;
 	/* Pages not recently referenced (size minus sampled hot pages) */
 	unsigned long cold_size;
+	/* Consecutive cold aging samples (0 = young/protected) */
+	unsigned long cold_streak;
 	short adj;
 };
+
+/*
+ * Per-mm aging state, the process-level analogue of MGLRU's
+ * generations: cold_streak counts consecutive cold samples (the
+ * process is in the "oldest generation" after several), and
+ * last_hot timestamps the last hot sample so the process stays
+ * protected for a min_ttl-like window afterwards. Entries are
+ * keyed by (mm, start_code), created on first sample, evicted
+ * round-robin, and removed from simple_lmk_mm_freed().
+ */
+#define SLMK_AGE_ENTRIES 128
+#define SLMK_MIN_TTL_MSEC 5000
+
+struct mm_age_entry {
+	struct mm_struct *mm;
+	unsigned long start_code;
+	unsigned long last_hot;
+	unsigned long cold_streak;
+};
+
+static struct mm_age_entry mm_age_table[SLMK_AGE_ENTRIES];
+static DEFINE_SPINLOCK(mm_age_lock);
+static unsigned int mm_age_cursor;
+
+/* Caller holds mm_age_lock. */
+static struct mm_age_entry *mm_age_find(struct mm_struct *mm,
+					unsigned long start_code)
+{
+	int i;
+
+	for (i = 0; i < SLMK_AGE_ENTRIES; i++) {
+		struct mm_age_entry *e = &mm_age_table[i];
+
+		if (e->mm == mm && e->start_code == start_code)
+			return e;
+	}
+	return NULL;
+}
+
+/* Caller holds mm_age_lock. */
+static struct mm_age_entry *mm_age_create(struct mm_struct *mm,
+					  unsigned long start_code)
+{
+	struct mm_age_entry *e = &mm_age_table[mm_age_cursor];
+
+	mm_age_cursor = (mm_age_cursor + 1) % SLMK_AGE_ENTRIES;
+	memset(e, 0, sizeof(*e));
+	e->mm = mm;
+	e->start_code = start_code;
+	return e;
+}
+
+/*
+ * Fold one aging sample into @mm's state and return its effective
+ * cold streak (0 when protected by the TTL window). A sample is hot
+ * when more than a quarter of its pages were recently referenced.
+ */
+static unsigned long mm_age_update(struct mm_struct *mm,
+				   unsigned long start_code,
+				   unsigned long hot, unsigned long total)
+{
+	struct mm_age_entry *e;
+	unsigned long streak;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mm_age_lock, flags);
+	e = mm_age_find(mm, start_code);
+	if (!e)
+		e = mm_age_create(mm, start_code);
+
+	if (total && hot * 4 > total) {
+		e->cold_streak = 0;
+		e->last_hot = jiffies;
+	} else if (e->cold_streak < 3) {
+		e->cold_streak++;
+	}
+
+	streak = e->cold_streak;
+	if (e->last_hot &&
+	    time_before(jiffies, e->last_hot +
+			msecs_to_jiffies(SLMK_MIN_TTL_MSEC)))
+		streak = 0;
+	spin_unlock_irqrestore(&mm_age_lock, flags);
+	return streak;
+}
+
+static void mm_age_remove(struct mm_struct *mm)
+{
+	struct mm_age_entry *e;
+	unsigned long flags;
+	int i;
+
+	spin_lock_irqsave(&mm_age_lock, flags);
+	for (i = 0; i < SLMK_AGE_ENTRIES; i++) {
+		e = &mm_age_table[i];
+		if (e->mm == mm)
+			memset(e, 0, sizeof(*e));
+	}
+	spin_unlock_irqrestore(&mm_age_lock, flags);
+}
 
 static struct victim_info victims[MAX_VICTIMS] __cacheline_aligned_in_smp;
 static struct task_struct *task_bucket[SHRT_MAX + 1] __cacheline_aligned;
@@ -87,6 +189,8 @@ static int victim_cmp_adj_cold(const void *lhs_ptr, const void *rhs_ptr)
 
 	if (lhs->adj != rhs->adj)
 		return rhs->adj - lhs->adj;
+	if (rhs->cold_streak != lhs->cold_streak)
+		return rhs->cold_streak > lhs->cold_streak ? 1 : -1;
 	if (rhs->cold_size != lhs->cold_size)
 		return rhs->cold_size - lhs->cold_size;
 	return rhs->size - lhs->size;
@@ -365,6 +469,7 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 			victims[*vindex].mm = vtsk->mm;
 			victims[*vindex].size = get_total_mm_pages(vtsk->mm);
 			victims[*vindex].cold_size = victims[*vindex].size;
+			victims[*vindex].cold_streak = 0;
 			victims[*vindex].adj = i;
 
 			/* Count the number of pages that have been found */
@@ -438,6 +543,7 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 				victim->mm = NULL;
 				victim->size = 0;
 				victim->cold_size = 0;
+				victim->cold_streak = 0;
 				victim->adj = SHRT_MIN;
 				continue;
 			}
@@ -445,6 +551,8 @@ static unsigned long find_victims(int *vindex, unsigned long target_pages,
 			victim->mm = relocked->mm;
 			victim->cold_size = victim->size > hot ?
 				victim->size - hot : 0;
+			victim->cold_streak = mm_age_update(relocked->mm,
+				relocked->mm->start_code, hot, victim->size);
 		}
 
 		/* Strict adj order first, then cold size within a tier */
@@ -534,10 +642,11 @@ static void scan_and_kill(unsigned long target_pages, short min_adj_floor)
 		struct task_struct *t, *vtsk = victim->tsk;
 		struct mm_struct *mm = victim->mm;
 
-		pr_info("Killing %s with adj %d to free %lu KiB (cold %lu KiB)\n", vtsk->comm,
+		pr_info("Killing %s with adj %d to free %lu KiB (cold %lu KiB, streak %lu)\n", vtsk->comm,
 			vtsk->signal->oom_score_adj,
 			victim->size << (PAGE_SHIFT - 10),
-			victim->cold_size << (PAGE_SHIFT - 10));
+			victim->cold_size << (PAGE_SHIFT - 10),
+			victim->cold_streak);
 
 		/* Make the victim reap anonymous memory first in exit_mmap() */
 		set_bit(MMF_OOM_VICTIM, &mm->flags);
@@ -791,6 +900,8 @@ static int simple_lmk_reaper_thread(void *data)
 void simple_lmk_mm_freed(struct mm_struct *mm)
 {
 	int i;
+
+	mm_age_remove(mm);
 
 	/*
 	 * Victims are guaranteed to have MMF_OOM_SKIP set after exit_mmap()
