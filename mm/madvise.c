@@ -419,6 +419,8 @@ regular_page:
 	tlb_change_page_size(tlb, PAGE_SIZE);
 restart:
 	orig_pte = pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
+	if (!orig_pte)
+		goto out;
 	flush_tlb_batched_pending(mm);
 	arch_enter_lazy_mmu_mode();
 	for (; addr < end; pte++, addr += PAGE_SIZE) {
@@ -512,8 +514,11 @@ restart:
 			deactivate_page(page);
 	}
 
-	arch_leave_lazy_mmu_mode();
-	pte_unmap_unlock(orig_pte, ptl);
+out:
+	if (orig_pte) {
+		arch_leave_lazy_mmu_mode();
+		pte_unmap_unlock(orig_pte, ptl);
+	}
 	if (pageout)
 		reclaim_pages(&page_list);
 	cond_resched();
