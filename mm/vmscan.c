@@ -1966,7 +1966,7 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
 		lruvec = mem_cgroup_page_lruvec(page, pgdat);
 
 		SetPageLRU(page);
-		add_page_to_lru_list(page, lruvec);
+		add_folio_to_lru_list(page_folio(page), lruvec);
 
 		if (PageActive(page)) {
 			int file = page_is_file_cache(page);
@@ -2025,7 +2025,7 @@ putback_inactive_pages_tail(struct lruvec *lruvec, struct list_head *page_list)
 		lruvec = mem_cgroup_page_lruvec(page, pgdat);
 
 		SetPageLRU(page);
-		add_page_to_lru_list_tail(page, lruvec);
+		add_folio_to_lru_list_tail(page_folio(page), lruvec);
 
 		if (put_page_testzero(page)) {
 			del_page_from_lru_list(page, lruvec);
@@ -2212,7 +2212,7 @@ static unsigned move_active_pages_to_lru(struct lruvec *lruvec,
 		VM_BUG_ON_PAGE(PageLRU(page), page);
 		list_del(&page->lru);
 		SetPageLRU(page);
-		add_page_to_lru_list(page, lruvec);
+		add_folio_to_lru_list(page_folio(page), lruvec);
 
 		if (put_page_testzero(page)) {
 			del_page_from_lru_list(page, lruvec);
@@ -4634,7 +4634,7 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 		success = lru_gen_del_page(lruvec, page, true);
 		VM_WARN_ON_ONCE_PAGE(!success, page);
 		SetPageSwapBacked(page);
-		add_page_to_lru_list_tail(page, lruvec);
+		add_folio_to_lru_list_tail(page_folio(page), lruvec);
 		return true;
 	}
 
@@ -5243,7 +5243,7 @@ static bool drain_evictable(struct lruvec *lruvec)
 
 			success = lru_gen_del_page(lruvec, page, false);
 			VM_WARN_ON_ONCE(!success);
-			add_page_to_lru_list(page, lruvec);
+			add_folio_to_lru_list(page_folio(page), lruvec);
 
 			if (!--remaining)
 				return false;
@@ -7825,7 +7825,7 @@ void check_move_unevictable_pages(struct page **pages, int nr_pages)
 		if (page_evictable(page)) {
 			del_page_from_lru_list(page, lruvec);
 			ClearPageUnevictable(page);
-			add_page_to_lru_list(page, lruvec);
+			add_folio_to_lru_list(page_folio(page), lruvec);
 			pgrescued++;
 		}
 	}

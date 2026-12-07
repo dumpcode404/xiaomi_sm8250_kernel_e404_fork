@@ -4,6 +4,7 @@
 
 #include <linux/huge_mm.h>
 #include <linux/swap.h>
+#include <linux/folio_compat.h>
 
 /**
  * page_is_file_cache - should the page be on a file LRU or anon LRU?
@@ -385,6 +386,18 @@ static __always_inline void add_page_to_lru_list_tail(struct page *page,
 
 	update_lru_size(lruvec, lru, page_zonenum(page), hpage_nr_pages(page));
 	list_add_tail(&page->lru, &lruvec->lists[lru]);
+}
+
+static __always_inline void add_folio_to_lru_list(struct folio *folio,
+					struct lruvec *lruvec)
+{
+	add_page_to_lru_list(folio_page(folio), lruvec);
+}
+
+static __always_inline void add_folio_to_lru_list_tail(struct folio *folio,
+					struct lruvec *lruvec)
+{
+	add_page_to_lru_list_tail(folio_page(folio), lruvec);
 }
 
 static __always_inline void del_page_from_lru_list(struct page *page,

@@ -452,8 +452,9 @@ void mark_page_accessed(struct page *page)
 }
 EXPORT_SYMBOL(mark_page_accessed);
 
-static void __lru_cache_add(struct page *page)
+static void __folio_cache_add(struct folio *folio)
 {
+	struct page *page = folio_page(folio);
 	struct pagevec *pvec = &get_cpu_var(lru_add_pvec);
 
 	/*
@@ -485,14 +486,14 @@ void lru_cache_add_anon(struct page *page)
 {
 	if (PageActive(page))
 		ClearPageActive(page);
-	__lru_cache_add(page);
+	__folio_cache_add(page_folio(page));
 }
 
 void lru_cache_add_file(struct page *page)
 {
 	if (PageActive(page))
 		ClearPageActive(page);
-	__lru_cache_add(page);
+	__folio_cache_add(page_folio(page));
 }
 EXPORT_SYMBOL(lru_cache_add_file);
 
@@ -509,7 +510,7 @@ void lru_cache_add(struct page *page)
 {
 	VM_BUG_ON_PAGE(PageActive(page) && PageUnevictable(page), page);
 	VM_BUG_ON_PAGE(PageLRU(page), page);
-	__lru_cache_add(page);
+	__folio_cache_add(page_folio(page));
 }
 
 /**
@@ -1028,7 +1029,7 @@ static void __pagevec_lru_add_fn(struct page *page, struct lruvec *lruvec,
 			count_vm_event(UNEVICTABLE_PGCULLED);
 	}
 
-	add_page_to_lru_list(page, lruvec);
+	add_folio_to_lru_list(page_folio(page), lruvec);
 	trace_mm_lru_insertion(page);
 }
 
