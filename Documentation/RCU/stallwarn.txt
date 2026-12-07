@@ -81,8 +81,6 @@ o	A hardware or software issue shuts off the scheduler-clock
 
 o	A bug in the RCU implementation.
 
-<<<<<<< HEAD
-=======
 o	A low-level kernel issue that either fails to invoke one of the
 	variants of rcu_eqs_enter(true), rcu_eqs_exit(true), ct_idle_enter(),
 	ct_idle_exit(), ct_irq_enter(), or ct_irq_exit() on the one
@@ -93,7 +91,6 @@ o	A low-level kernel issue that either fails to invoke one of the
 	kernel with CONFIG_RCU_EQS_DEBUG=y can help track down these types
 	of issues, which sometimes arise in architecture-specific code.
 
->>>>>>> c5d26f2a5115 (UPSTREAM: context_tracking: Take idle eqs entrypoints over RCU)
 o	A hardware failure.  This is quite unlikely, but has occurred
 	at least once in real life.  A CPU failed in a running system,
 	becoming unresponsive, but not causing an immediate crash.
