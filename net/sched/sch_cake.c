@@ -228,7 +228,7 @@ struct cake_sched_data {
 	u64		buffer_used;
 
 	struct u64_stats_sync buffer_max_used_sync;
-	u64_stats_t	buffer_max_used;
+	u64		buffer_max_used;
 	u32		buffer_limit;
 	u32		buffer_config_limit;
 
@@ -1839,9 +1839,9 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
 		b->bulk_flow_count++;
 	}
 
-	if (q->buffer_used > u64_stats_read(&q->buffer_max_used)) {
+	if (q->buffer_used > q->buffer_max_used) {
 		u64_stats_update_begin(&q->buffer_max_used_sync);
-		u64_stats_set(&q->buffer_max_used, q->buffer_used);
+		q->buffer_max_used = q->buffer_used;
 		u64_stats_update_end(&q->buffer_max_used_sync);
 	}
 
@@ -2813,7 +2813,7 @@ static int cake_dump_stats(struct Qdisc *sch, struct gnet_dump *d)
 
 	do {
 		start = u64_stats_fetch_begin(&q->buffer_max_used_sync);
-		buffer_max_used = u64_stats_read(&q->buffer_max_used);
+		buffer_max_used = q->buffer_max_used;
 	} while (u64_stats_fetch_retry(&q->buffer_max_used_sync, start));
 
 	PUT_STAT_U64(CAPACITY_ESTIMATE64, q->avg_peak_bandwidth);
