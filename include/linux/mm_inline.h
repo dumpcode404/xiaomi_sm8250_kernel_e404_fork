@@ -309,6 +309,25 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
 	return true;
 }
 
+/**
+ * page_migrate_lru_refs - copy the reference state to a new page
+ * @new: the destination page
+ * @old: the source page
+ *
+ * Transfer the reference state to @new during migration: the MGLRU
+ * refs count, including PG_referenced, or just PG_referenced for the
+ * active/inactive LRU. (Page-based counterpart of upstream
+ * folio_migrate_lru_refs(); struct folio is the folio_compat page
+ * overlay in this tree.)
+ */
+static inline void page_migrate_lru_refs(struct page *new, const struct page *old)
+{
+	unsigned long refs = READ_ONCE(old->flags) & LRU_REFS_MASK;
+
+	BUILD_BUG_ON(LRU_REFS_MASK & BIT(PG_referenced));
+	set_mask_bits(&new->flags, LRU_REFS_MASK, refs);
+}
+
 #else
 
 static inline bool lru_gen_enabled(void)
@@ -334,6 +353,12 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bool reclaiming)
 {
 	return false;
+}
+
+static inline void page_migrate_lru_refs(struct page *new, const struct page *old)
+{
+	if (PageReferenced(old))
+		SetPageReferenced(new);
 }
 
 #endif /* CONFIG_LRU_GEN */

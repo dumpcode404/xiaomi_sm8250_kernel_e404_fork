@@ -661,8 +661,8 @@ void migrate_page_states(struct page *newpage, struct page *page)
 
 	if (PageError(page))
 		SetPageError(newpage);
-	if (PageReferenced(page))
-		SetPageReferenced(newpage);
+	/* Copy the reference state, including PG_referenced */
+	page_migrate_lru_refs(newpage, page);
 	if (PageUptodate(page))
 		SetPageUptodate(newpage);
 	if (TestClearPageActive(page)) {
