@@ -6062,6 +6062,53 @@ out:
 		return MEMCG_PROT_NONE;
 }
 
+#ifdef CONFIG_LRU_GEN
+/**
+ * mem_cgroup_calculate_protection_path - refresh effective protection
+ * along the path from @root down to @memcg
+ * @root: the top ancestor of the sub-tree being checked (NULL for root_mem_cgroup)
+ * @memcg: the target memory cgroup
+ *
+ * mem_cgroup_protected() is not stateless: a cgroup's emin/elow derive
+ * from its parent's cached values, so an isolated query can use stale
+ * parent protection and misjudge grandchildren sub-trees (see the
+ * WARNING above). Walk the parent chain and recompute top-down first,
+ * so a subsequent mem_cgroup_protected() query for @memcg is accurate.
+ *
+ * 4.19 has no cgroup ancestors[]/cgroup_css() path walk available here,
+ * hence the explicit parent_mem_cgroup() walk over a bounded depth
+ * (far above any realistic Android cgroup depth).
+ */
+void mem_cgroup_calculate_protection_path(struct mem_cgroup *root,
+					  struct mem_cgroup *memcg)
+{
+	struct mem_cgroup *path[64];
+	struct mem_cgroup *cur;
+	int nr = 0, i;
+
+	if (mem_cgroup_disabled())
+		return;
+
+	if (!root)
+		root = root_mem_cgroup;
+
+	if (memcg == root)
+		return;
+
+	for (cur = memcg; cur && cur != root; cur = parent_mem_cgroup(cur)) {
+		if (nr >= ARRAY_SIZE(path))
+			return;	/* too deep: leave cached values as-is */
+		path[nr++] = cur;
+	}
+
+	if (cur != root)
+		return;	/* not a descendant of @root */
+
+	for (i = nr - 1; i >= 0; i--)
+		mem_cgroup_protected(root, path[i]);
+}
+#endif /* CONFIG_LRU_GEN */
+
 /**
  * mem_cgroup_try_charge - try charging a page
  * @page: page to charge

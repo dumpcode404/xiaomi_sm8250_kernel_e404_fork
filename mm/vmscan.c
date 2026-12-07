@@ -4211,11 +4211,15 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 	long nr_to_scan;
 	int swappiness = get_swappiness(lruvec, sc);
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
-	enum mem_cgroup_protection prot = mem_cgroup_protected(NULL, memcg);
+	enum mem_cgroup_protection prot;
 	DEFINE_MAX_SEQ(lruvec);
 	DEFINE_MIN_SEQ(lruvec);
 
 	VM_WARN_ON_ONCE(sc->memcg_low_reclaim);
+
+	/* Refresh ancestor protection top-down before querying @memcg. */
+	mem_cgroup_calculate_protection_path(NULL, memcg);
+	prot = mem_cgroup_protected(NULL, memcg);
 
 	if (prot == MEMCG_PROT_MIN)
 		return false;
