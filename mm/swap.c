@@ -454,7 +454,7 @@ EXPORT_SYMBOL(mark_page_accessed);
 
 static void __folio_cache_add(struct folio *folio)
 {
-	struct page *page = folio_page(folio);
+	struct page *page = folio_page(folio, 0);
 	struct pagevec *pvec = &get_cpu_var(lru_add_pvec);
 
 	/*

@@ -391,13 +391,13 @@ static __always_inline void add_page_to_lru_list_tail(struct page *page,
 static __always_inline void add_folio_to_lru_list(struct folio *folio,
 					struct lruvec *lruvec)
 {
-	add_page_to_lru_list(folio_page(folio), lruvec);
+	add_page_to_lru_list(folio_page(folio, 0), lruvec);
 }
 
 static __always_inline void add_folio_to_lru_list_tail(struct folio *folio,
 					struct lruvec *lruvec)
 {
-	add_page_to_lru_list_tail(folio_page(folio), lruvec);
+	add_page_to_lru_list_tail(folio_page(folio, 0), lruvec);
 }
 
 static __always_inline void del_page_from_lru_list(struct page *page,
