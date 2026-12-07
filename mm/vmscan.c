@@ -3981,10 +3981,9 @@ done:
 	return true;
 }
 
-static bool try_to_inc_min_seq(struct lruvec *lruvec, int swappiness)
+static void try_to_inc_min_seq(struct lruvec *lruvec, int swappiness)
 {
 	int gen, type, zone;
-	bool success = false;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	DEFINE_MIN_SEQ(lruvec);
 
@@ -4022,10 +4021,7 @@ next:
 
 		reset_ctrl_pos(lruvec, type, true);
 		WRITE_ONCE(lrugen->min_seq[type], min_seq[type]);
-		success = true;
 	}
-
-	return success;
 }
 
 static bool inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
@@ -4577,7 +4573,7 @@ static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_c
 
 static int scan_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 		      struct scan_control *sc, int type, int tier,
-		      struct list_head *list)
+		      struct list_head *list, int *isolatedp)
 {
 	int i;
 	int gen;
@@ -4650,12 +4646,8 @@ static int scan_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 
 	if (type == LRU_GEN_FILE)
 		sc->nr.file_taken += isolated;
-	/*
-	 * There might not be eligible pages due to reclaim_idx, may_unmap and
-	 * may_writepage. Check the remaining to prevent livelock if there is no
-	 * progress.
-	 */
-	return isolated || !remaining ? scanned : 0;
+	*isolatedp = isolated;
+	return scanned;
 }
 
 static int get_tier_idx(struct lruvec *lruvec, int type)
@@ -4700,25 +4692,31 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 
 static int isolate_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 			 struct scan_control *sc, int swappiness,
-			 int *type_scanned, struct list_head *list)
+			 struct list_head *list, int *isolated,
+			 int *isolate_type, int *isolate_scanned)
 {
 	int i;
+	int total_scanned = 0;
 	int type = get_type_to_scan(lruvec, swappiness);
 
 	for_each_evictable_type(i, swappiness) {
 		int scanned;
 		int tier = get_tier_idx(lruvec, type);
 
-		*type_scanned = type;
+		scanned = scan_pages(nr_to_scan, lruvec, sc, type, tier, list,
+				     isolated);
 
-		scanned = scan_pages(nr_to_scan, lruvec, sc, type, tier, list);
-		if (scanned)
-			return scanned;
+		total_scanned += scanned;
+		if (*isolated) {
+			*isolate_type = type;
+			*isolate_scanned = scanned;
+			break;
+		}
 
 		type = !type;
 	}
 
-	return 0;
+	return total_scanned;
 }
 
 static int evict_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
@@ -4727,6 +4725,7 @@ static int evict_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 	int type;
 	int scanned;
 	int reclaimed;
+	int isolated = 0, type_scanned;
 	int nr_isolated = 0;
 	LIST_HEAD(list);
 	LIST_HEAD(clean);
@@ -4737,19 +4736,20 @@ static int evict_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 	struct lru_gen_mm_walk *walk;
 	bool skip_retry = false;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
-	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	struct reclaim_stat stat = {0};
 
 	spin_lock_irq(&pgdat->lru_lock);
 
-	scanned = isolate_pages(nr_to_scan, lruvec, sc, swappiness, &type, &list);
+	/* In case page deletion left empty old gens, flush them */
+	try_to_inc_min_seq(lruvec, swappiness);
 
-	if (try_to_inc_min_seq(lruvec, swappiness))
-		scanned++;
+	scanned = isolate_pages(nr_to_scan, lruvec, sc, swappiness,
+				&list, &isolated, &type, &type_scanned);
 
-	if (evictable_min_seq(lrugen->min_seq, swappiness) + MIN_NR_GENS > lrugen->max_seq)
-		scanned = 0;
+	/* Scanning may have emptied the oldest gen, flush it */
+	if (scanned)
+		try_to_inc_min_seq(lruvec, swappiness);
 
 	spin_unlock_irq(&pgdat->lru_lock);
 
