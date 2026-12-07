@@ -762,6 +762,32 @@ struct page_referenced_arg {
 	struct mem_cgroup *memcg;
 };
 /*
+ * Batched clear+flush of the young bit over consecutive PTEs of one
+ * compound page (local counterpart of upstream
+ * clear_flush_young_ptes_notify()): clear every young bit first, then
+ * flush the range and notify once instead of per PTE.
+ */
+static bool clear_flush_young_ptes_notify(struct vm_area_struct *vma,
+					  unsigned long addr, pte_t *ptep,
+					  unsigned int nr)
+{
+	bool young = false;
+	unsigned int i;
+
+	for (i = 0; i < nr; i++)
+		young |= ptep_test_and_clear_young(vma, addr + i * PAGE_SIZE,
+						    ptep + i);
+
+	if (young)
+		flush_tlb_range(vma, addr, addr + nr * PAGE_SIZE);
+
+	young |= mmu_notifier_clear_flush_young(vma->vm_mm, addr,
+						addr + nr * PAGE_SIZE);
+
+	return young;
+}
+
+/*
  * arg: page_referenced_arg will be passed
  */
 static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
@@ -785,6 +811,18 @@ static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
 		}
 
 		if (pvmw.pte) {
+			unsigned int nr = 1;
+
+			if (PageCompound(page)) {
+				unsigned long end_addr = pmd_addr_end(address,
+								      vma->vm_end);
+				unsigned int max_nr = (end_addr - address) >> PAGE_SHIFT;
+				pte_t ptent = *pvmw.pte;
+
+				nr = page_pte_batch_flags(page, pvmw.pte,
+							  &ptent, max_nr, 0);
+			}
+
 			/*
 			 * When LRU is switching, the surrounding pages may
 			 * be on either classic or MGLRU lists, so skip the
@@ -792,12 +830,12 @@ static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
 			 */
 			if (lru_gen_enabled() && !lru_gen_switching() &&
 			    pte_young(*pvmw.pte) && vma_has_recency(vma)) {
-				lru_gen_look_around(&pvmw);
+				lru_gen_look_around(&pvmw, nr);
 				referenced++;
 			}
 
-			if (ptep_clear_flush_young_notify(vma, address,
-						pvmw.pte)) {
+			if (clear_flush_young_ptes_notify(vma, address,
+							  pvmw.pte, nr)) {
 				/*
 				 * Don't treat a reference through
 				 * a sequentially or randomly read mapping as
@@ -809,6 +847,13 @@ static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
 				 */
 				if (likely(vma_has_recency(vma)))
 					referenced++;
+			}
+
+			if (nr > 1) {
+				pra->mapcount -= nr - 1;
+				/* Skip the batched PTEs */
+				pvmw.pte += nr - 1;
+				pvmw.address += (nr - 1) * PAGE_SIZE;
 			}
 		} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE)) {
 			if (pmdp_clear_flush_young_notify(vma, address,

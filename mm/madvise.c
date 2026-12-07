@@ -386,7 +386,10 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 			return 0;
 		}
 
-		if (pmd_young(orig_pmd)) {
+		if (!pageout && pmd_young(orig_pmd)) {
+			pmdp_test_and_clear_young(vma, addr, pmd);
+			tlb_remove_pmd_tlb_entry(tlb, pmd, addr);
+		} else if (pmd_young(orig_pmd)) {
 			pmdp_invalidate(vma, addr, pmd);
 			orig_pmd = pmd_mkold(orig_pmd);
 
@@ -419,6 +422,8 @@ regular_page:
 	tlb_change_page_size(tlb, PAGE_SIZE);
 restart:
 	orig_pte = pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
+	if (!orig_pte)
+		goto out;
 	flush_tlb_batched_pending(mm);
 	arch_enter_lazy_mmu_mode();
 	for (; addr < end; pte++, addr += PAGE_SIZE) {
@@ -512,8 +517,11 @@ restart:
 			deactivate_page(page);
 	}
 
-	arch_leave_lazy_mmu_mode();
-	pte_unmap_unlock(orig_pte, ptl);
+out:
+	if (orig_pte) {
+		arch_leave_lazy_mmu_mode();
+		pte_unmap_unlock(orig_pte, ptl);
+	}
 	if (pageout)
 		reclaim_pages(&page_list);
 	cond_resched();
@@ -686,6 +694,14 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
 		if (PageSwapCache(page) || PageDirty(page)) {
 			if (!trylock_page(page))
 				continue;
+			/*
+			 * KSM pages can gain new mappings at any time, so we must
+			 * not clear their dirty flag.
+			 */
+			if (PageKsm(page)) {
+				unlock_page(page);
+				continue;
+			}
 			/*
 			 * If page is shared with others, we couldn't clear
 			 * PG_dirty of the page.

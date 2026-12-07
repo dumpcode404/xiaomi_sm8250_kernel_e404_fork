@@ -130,6 +130,19 @@ static void tlb_remove_table_one(void *table)
 	__tlb_remove_table(table);
 }
 
+#ifdef CONFIG_HAVE_RCU_TABLE_FREE
+/*
+ * Wait for all CPUs to have serviced any page-table related IPIs.
+ * khugepaged's collapse path needs this before repurposing a page
+ * table page, and arm64 (which selects HAVE_RCU_TABLE_FREE) has no
+ * arch-provided definition of this hook.
+ */
+void tlb_remove_table_sync_one(void)
+{
+	smp_call_function(tlb_remove_table_smp_sync, NULL, 1);
+}
+#endif
+
 static void tlb_remove_table_rcu(struct rcu_head *head)
 {
 	struct mmu_table_batch *batch;

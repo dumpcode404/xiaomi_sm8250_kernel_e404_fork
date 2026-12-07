@@ -610,4 +610,75 @@ static inline bool is_migrate_highatomic_page(struct page *page)
 
 void setup_zone_pageset(struct zone *zone);
 extern struct page *alloc_new_node_page(struct page *page, unsigned long node);
+
+/*
+ * Page-based backport of upstream folio_pte_batch_flags() (mainline
+ * 56e5b60b2114): detect batches of consecutive PTEs mapping consecutive
+ * pages of the same compound page, so that young-bit clearing and
+ * generation updates happen once per compound page instead of once per
+ * PTE. Upstream relies on pte_batch_hint()/pte_advance_pfn() and the
+ * full FPB_* flag set, none of which exist in this 4.19 tree; this
+ * conservative variant only checks present + consecutive PFNs within
+ * the same compound page (sufficient for young clearing, which is
+ * idempotent per PTE) and optionally merges young/dirty bits.
+ *
+ * Callers must hold the PTL and limit @max_nr to a single page table
+ * and a single VMA, as all local PTE walkers do.
+ */
+typedef int __bitwise pfb_t;
+
+/* Merge young/dirty bits across the batch into *@ptentp. */
+#define PAGE_BATCH_MERGE_YOUNG_DIRTY	((__force pfb_t)BIT(0))
+
+static inline unsigned int page_pte_batch_flags(struct page *page,
+						pte_t *ptep, pte_t *ptentp,
+						unsigned int max_nr,
+						pfb_t flags)
+{
+	struct page *head = compound_head(page);
+	unsigned long head_pfn = page_to_pfn(head);
+	unsigned long first_pfn = pte_pfn(*ptentp);
+	unsigned int nr = 1;
+	bool any_young = false, any_dirty = false;
+
+	VM_WARN_ON_ONCE(!PageCompound(head));
+	VM_WARN_ON_ONCE(!pte_present(*ptentp));
+	VM_WARN_ON_ONCE(first_pfn < head_pfn ||
+			 first_pfn - head_pfn >= hpage_nr_pages(head));
+
+	while (nr < max_nr) {
+		pte_t pte;
+		unsigned long pfn;
+
+		/* stop at the end of the compound page */
+		if (first_pfn - head_pfn + nr >= hpage_nr_pages(head))
+			break;
+
+		pte = ptep[nr];
+		if (!pte_present(pte))
+			break;
+
+		pfn = pte_pfn(pte);
+		/* must map the next consecutive page of this compound */
+		if (pfn != first_pfn + nr)
+			break;
+
+		if (flags & PAGE_BATCH_MERGE_YOUNG_DIRTY) {
+			any_young |= pte_young(pte);
+			any_dirty |= pte_dirty(pte);
+		}
+
+		nr++;
+	}
+
+	if (flags & PAGE_BATCH_MERGE_YOUNG_DIRTY) {
+		if (any_young)
+			*ptentp = pte_mkyoung(*ptentp);
+		if (any_dirty)
+			*ptentp = pte_mkdirty(*ptentp);
+	}
+
+	return nr;
+}
+
 #endif	/* __MM_INTERNAL_H */

@@ -1693,6 +1693,15 @@ bool madvise_free_huge_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,
 		goto out;
 
 	/*
+	 * KSM pages can gain new mappings at any time, so we must not
+	 * clear their dirty flag (same guard as the PTE path).
+	 */
+	if (PageKsm(page)) {
+		unlock_page(page);
+		goto out;
+	}
+
+	/*
 	 * If user want to discard part-pages of THP, split it so MADV_FREE
 	 * will deactivate only them.
 	 */
