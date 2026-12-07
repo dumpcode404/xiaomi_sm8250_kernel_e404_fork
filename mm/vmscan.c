@@ -3287,7 +3287,7 @@ static int page_update_gen(struct page *page, int gen, int *type, unsigned long 
 	return ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 }
 
-static int __page_inc_gen(struct page *page, int old_gen, bool reclaiming, bool *increased)
+static int __page_inc_gen(struct page *page, int old_gen, bool *increased)
 {
 	unsigned long new_flags, old_flags;
 	int new_gen;
@@ -3309,9 +3309,6 @@ static int __page_inc_gen(struct page *page, int old_gen, bool reclaiming, bool 
 
 		new_flags = old_flags & ~(LRU_GEN_MASK | LRU_REFS_FLAGS);
 		new_flags |= (new_gen + 1UL) << LRU_GEN_PGOFF;
-		/* for end_page_writeback() */
-		if (reclaiming)
-			new_flags |= BIT(PG_reclaim);
 	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 
 	if (increased)
@@ -3320,14 +3317,14 @@ static int __page_inc_gen(struct page *page, int old_gen, bool reclaiming, bool 
 	return new_gen;
 }
 
-static int page_inc_gen(struct lruvec *lruvec, struct page *page, bool reclaiming)
+static int page_inc_gen(struct lruvec *lruvec, struct page *page)
 {
 	int type = page_is_file_cache(page);
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
 	bool gen_increased;
 
-	new_gen = __page_inc_gen(page, old_gen, reclaiming, &gen_increased);
+	new_gen = __page_inc_gen(page, old_gen, &gen_increased);
 	if (gen_increased)
 		lru_gen_update_size(lruvec, page, old_gen, new_gen);
 
@@ -3937,7 +3934,7 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
 			VM_WARN_ON_ONCE_PAGE(page_is_file_cache(page) != type, page);
 			VM_WARN_ON_ONCE_PAGE(page_zonenum(page) != zone, page);
 
-			new_gen = __page_inc_gen(page, old_gen, false, &gen_increased);
+			new_gen = __page_inc_gen(page, old_gen, &gen_increased);
 			/*
 			 * If the generation did not advance, this is a
 			 * promotion of a hot page -- keep it at the head
@@ -4497,7 +4494,7 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 
 	/* protected */
 	if (tier > tier_idx || refs + workingset == BIT(LRU_REFS_WIDTH) + 1) {
-		gen = page_inc_gen(lruvec, page, false);
+		gen = page_inc_gen(lruvec, page);
 		list_move(&page->lru, &lrugen->lists[gen][type][zone]);
 
 		/* don't count the workingset being lazily promoted */
@@ -4512,7 +4509,7 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 
 	/* ineligible */
 	if (zone > sc->reclaim_idx) {
-		gen = page_inc_gen(lruvec, page, false);
+		gen = page_inc_gen(lruvec, page);
 		list_move_tail(&page->lru, &lrugen->lists[gen][type][zone]);
 		return true;
 	}
