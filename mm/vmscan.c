@@ -4921,9 +4921,15 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 		DEFINE_MAX_SEQ(lruvec);
 
 		/*
-		 * 4.19 has no mem_cgroup_below_min(); the local equivalent
-		 * gate is MEMCG_PROT_MIN from mem_cgroup_protected().
+		 * Refresh ancestor protection top-down before querying:
+		 * direct/debugfs eviction reaches this loop without a
+		 * preceding top-down traversal, and the kswapd aging
+		 * traversal may be skipped optimistically. 4.19 has no
+		 * mem_cgroup_below_min(); the local equivalent gate is
+		 * MEMCG_PROT_MIN from mem_cgroup_protected().
 		 */
+		mem_cgroup_calculate_protection_path(sc->target_mem_cgroup,
+						     memcg);
 		if (mem_cgroup_protected(sc->target_mem_cgroup, memcg) ==
 		    MEMCG_PROT_MIN)
 			break;
