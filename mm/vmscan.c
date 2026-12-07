@@ -4175,13 +4175,30 @@ done:
 	return success;
 }
 
+static unsigned long lruvec_evictable_size(struct lruvec *lruvec, int swappiness)
+{
+	int gen, type, zone;
+	unsigned long seq, total = 0;
+	struct lru_gen_struct *lrugen = &lruvec->lrugen;
+	DEFINE_MAX_SEQ(lruvec);
+	DEFINE_MIN_SEQ(lruvec);
+
+	for_each_evictable_type(type, swappiness) {
+		for (seq = min_seq[type]; seq <= max_seq; seq++) {
+			gen = lru_gen_from_seq(seq);
+			for (zone = 0; zone < MAX_NR_ZONES; zone++)
+				total += max(READ_ONCE(lrugen->nr_pages[gen][type][zone]), 0L);
+		}
+	}
+
+	return total;
+}
+
 static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 			     unsigned long *min_seq, struct scan_control *sc,
 			     int swappiness, long *nr_to_scan)
 {
-	int gen, type, zone;
-	long size = 0;
-	struct lru_gen_struct *lrugen = &lruvec->lrugen;
+	long size;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
 	*nr_to_scan = 0;
@@ -4189,16 +4206,7 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
 	if (evictable_min_seq(min_seq, swappiness) + MIN_NR_GENS > max_seq)
 		return true;
 
-	for_each_evictable_type(type, swappiness) {
-		unsigned long seq;
-
-		for (seq = min_seq[type]; seq <= max_seq; seq++) {
-			gen = lru_gen_from_seq(seq);
-
-			for (zone = 0; zone < MAX_NR_ZONES; zone++)
-				size += max(READ_ONCE(lrugen->nr_pages[gen][type][zone]), 0L);
-		}
-	}
+	size = lruvec_evictable_size(lruvec, swappiness);
 
 	/* Try to reclaim all memory from an offlined memcg. */
 	*nr_to_scan = mem_cgroup_online(memcg) ? size >> sc->priority : size;
