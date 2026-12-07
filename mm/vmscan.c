@@ -4195,21 +4195,17 @@ static unsigned long lruvec_evictable_size(struct lruvec *lruvec, int swappiness
 }
 
 static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
-			     unsigned long *min_seq, struct scan_control *sc,
-			     int swappiness, long *nr_to_scan)
+			     struct scan_control *sc, int swappiness)
 {
-	long size;
-	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	DEFINE_MIN_SEQ(lruvec);
 
-	*nr_to_scan = 0;
 	/* have to run aging, since eviction is not possible anymore */
 	if (evictable_min_seq(min_seq, swappiness) + MIN_NR_GENS > max_seq)
 		return true;
 
-	size = lruvec_evictable_size(lruvec, swappiness);
-
-	/* Try to reclaim all memory from an offlined memcg. */
-	*nr_to_scan = mem_cgroup_online(memcg) ? size >> sc->priority : size;
+	/* try to avoid aging, do gentle reclaim at the default priority */
+	if (sc->priority == DEF_PRIORITY)
+		return false;
 
 	/* better to run aging even though eviction is still possible */
 	return evictable_min_seq(min_seq, swappiness) + MIN_NR_GENS == max_seq;
@@ -4231,17 +4227,30 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 	if (prot == MEMCG_PROT_MIN)
 		return false;
 
-	need_aging = should_run_aging(lruvec, max_seq, min_seq, sc, swappiness,
-				     &nr_to_scan);
+	need_aging = should_run_aging(lruvec, max_seq, sc, swappiness);
 
 	if (min_ttl) {
 		int gen = lru_gen_from_seq(evictable_min_seq(min_seq, swappiness));
 		unsigned long birth = READ_ONCE(lruvec->lrugen.timestamps[gen]);
+		unsigned long size = lruvec_evictable_size(lruvec, swappiness);
 
 		if (time_is_after_jiffies(birth + min_ttl))
 			return false;
 
-		/* The size is likely too small to be helpful. */
+		/*
+		 * The size is likely too small to be helpful. Keep the
+		 * pre-restructure nr_to_scan semantics local to this
+		 * legacy age_lruvec() path: 0 when eviction is impossible,
+		 * otherwise the priority-scaled (or raw, if offlined)
+		 * evictable size.
+		 */
+		if (evictable_min_seq(min_seq, swappiness) + MIN_NR_GENS > max_seq)
+			nr_to_scan = 0;
+		else if (mem_cgroup_online(memcg))
+			nr_to_scan = size >> sc->priority;
+		else
+			nr_to_scan = size;
+
 		if (!nr_to_scan && sc->priority != DEF_PRIORITY)
 			return false;
 	}
@@ -4830,34 +4839,20 @@ retry:
 }
 
 static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc,
-			   int swappiness, bool *need_aging)
+			   struct mem_cgroup *memcg, int swappiness)
 {
-	long nr_to_scan;
-	DEFINE_MAX_SEQ(lruvec);
-	DEFINE_MIN_SEQ(lruvec);
+	unsigned long nr_to_scan, evictable;
 
-	*need_aging = should_run_aging(lruvec, max_seq, min_seq, sc, swappiness,
-					 &nr_to_scan);
-	if (!*need_aging)
-		return nr_to_scan;
+	evictable = lruvec_evictable_size(lruvec, swappiness);
 
-	/* skip the aging path at the default priority */
-	if (sc->priority == DEF_PRIORITY)
-		goto done;
+	/* try to scrape all its memory if this memcg was deleted */
+	if (!mem_cgroup_online(memcg))
+		return evictable;
 
-	/* leave the work to lru_gen_age_node() */
-	if (current_is_kswapd())
-		return 0;
+	nr_to_scan = evictable;
+	nr_to_scan >>= sc->priority;
 
-	/*
-	 * E404: direct reclaim must not stall on page-table walks.
-	 * walk_mm() in try_to_inc_max_seq() scans all mm's and takes
-	 * mmap_sem, which spikes allocation latency -> UI stutter on
-	 * medium-high usage. Leave aging to kswapd, only evict
-	 * already-aged generations here.
-	 */
-done:
-	return evictable_min_seq(min_seq, swappiness) + MIN_NR_GENS <= max_seq ? nr_to_scan : 0;
+	return nr_to_scan;
 }
 
 static bool should_abort_scan(struct lruvec *lruvec, unsigned long seq,
@@ -4919,44 +4914,61 @@ static bool should_abort_scan(struct lruvec *lruvec, unsigned long seq,
 static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	struct blk_plug plug;
-	long scanned = 0;
 	bool need_aging = false;
 	bool need_swapping = false;
+	long nr_batch, nr_to_scan;
 	unsigned long reclaimed = sc->nr_reclaimed;
-	DEFINE_MAX_SEQ(lruvec);
+	int swappiness;
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+
+	if (sc->may_swap)
+		swappiness = get_swappiness(lruvec, sc);
+	else if (global_reclaim(sc) && get_swappiness(lruvec, sc))
+		swappiness = 1;
+	else
+		swappiness = 0;
+
+	nr_to_scan = get_nr_to_scan(lruvec, sc, memcg, swappiness);
 
 	blk_start_plug(&plug);
 
 	set_mm_walk(lruvec_pgdat(lruvec));
 
-	while (true) {
+	while (nr_to_scan > 0) {
 		int delta;
-		int swappiness;
-		long nr_to_scan;
+		DEFINE_MAX_SEQ(lruvec);
 
-		if (sc->may_swap)
-			swappiness = get_swappiness(lruvec, sc);
-		else if (global_reclaim(sc) && get_swappiness(lruvec, sc))
-			swappiness = 1;
-		else
-			swappiness = 0;
+		/*
+		 * 4.19 has no mem_cgroup_below_min(); the local equivalent
+		 * gate is MEMCG_PROT_MIN from mem_cgroup_protected().
+		 */
+		if (mem_cgroup_protected(sc->target_mem_cgroup, memcg) ==
+		    MEMCG_PROT_MIN)
+			break;
 
-		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, &need_aging);
-		if (!nr_to_scan)
-			goto done;
-
-		delta = evict_pages(min(nr_to_scan, (long)MAX_LRU_BATCH), lruvec, sc,
-				    swappiness, &need_swapping);
+		if (should_run_aging(lruvec, max_seq, sc, swappiness)) {
+			need_aging = true;
+			/*
+			 * E404: direct reclaim must not stall on mm-list
+			 * walks from aging; leave aging to kswapd's
+			 * age_lruvec() and evict already-aged gens here.
+			 */
+			if (!current_is_kswapd())
+				goto evict;
+			try_to_inc_max_seq(lruvec, max_seq, swappiness, false);
+			/* stop scanning as it's low on cold folios */
+			break;
+		}
+evict:
+		nr_batch = min(nr_to_scan, (long)MAX_LRU_BATCH);
+		delta = evict_pages(nr_batch, lruvec, sc, swappiness, &need_swapping);
 		if (!delta)
-			goto done;
-
-		scanned += delta;
-		if (scanned >= nr_to_scan)
 			break;
 
 		if (should_abort_scan(lruvec, max_seq, sc, need_swapping))
 			break;
 
+		nr_to_scan -= delta;
 		cond_resched();
 	}
 
@@ -4969,7 +4981,7 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 
 	if (sc->nr_reclaimed - reclaimed >= MIN_LRU_BATCH && !need_aging)
 		sc->memcgs_need_aging = false;
-done:
+
 	clear_mm_walk();
 
 	blk_finish_plug(&plug);
