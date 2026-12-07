@@ -3503,6 +3503,26 @@ static bool suitable_to_scan(int total, int young)
 	return young * n >= total;
 }
 
+/*
+ * Batched young-bit clearing over consecutive PTEs of one compound page.
+ * Local walkers use plain ptep_test_and_clear_young() (no mmu-notifier
+ * range call), so this loop preserves exactly the per-PTE semantics;
+ * see page_pte_batch_flags() in mm/internal.h.
+ */
+static bool test_and_clear_young_ptes(struct vm_area_struct *vma,
+				      unsigned long addr, pte_t *ptep,
+				      unsigned int nr)
+{
+	bool young = false;
+	unsigned int i;
+
+	for (i = 0; i < nr; i++)
+		young |= ptep_test_and_clear_young(vma, addr + i * PAGE_SIZE,
+						    ptep + i);
+
+	return young;
+}
+
 static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 			   struct mm_walk *walk)
 {
@@ -3517,6 +3537,7 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 	struct pglist_data *pgdat = lruvec_pgdat(priv->lruvec);
 	int old_gen, new_gen = lru_gen_from_seq(priv->max_seq);
 	int type;
+	unsigned int nr;
 
 	VM_WARN_ON_ONCE(pmd_trans_huge(*pmd) || pmd_devmap(*pmd));
 
@@ -3529,33 +3550,44 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 	pte = pte_offset_map(pmd, start & PMD_MASK);
 restart:
 	i = (start >> PAGE_SHIFT) & (PTRS_PER_PTE - 1);
-	for (addr = start; addr != end; i++, addr += PAGE_SIZE) {
+	for (addr = start; addr != end; i += nr, addr += nr * PAGE_SIZE) {
 		struct page *page;
 		unsigned long pfn;
+		pte_t ptent = pte[i];
 
+		nr = 1;
 		total++;
 		priv->mm_stats[MM_LEAF_TOTAL]++;
 
-		pfn = get_pte_pfn(pte[i], walk->vma, addr);
+		pfn = get_pte_pfn(ptent, walk->vma, addr);
 		if (pfn == -1)
 			continue;
-
-		if (!pte_young(pte[i])) {
-			priv->mm_stats[MM_LEAF_OLD]++;
-			continue;
-		}
 
 		page = get_pfn_page(pfn, memcg, pgdat);
 		if (!page)
 			continue;
 
-		if (!ptep_test_and_clear_young(walk->vma, addr, pte + i))
+		if (PageCompound(page)) {
+			unsigned int max_nr = (end - addr) >> PAGE_SHIFT;
+
+			nr = page_pte_batch_flags(page, pte + i, &ptent,
+						  max_nr,
+						  PAGE_BATCH_MERGE_YOUNG_DIRTY);
+			total += nr - 1;
+			priv->mm_stats[MM_LEAF_TOTAL] += nr - 1;
+		}
+
+		if (!test_and_clear_young_ptes(walk->vma, addr, pte + i, nr)) {
+			priv->mm_stats[MM_LEAF_OLD]++;
 			continue;
+		}
 
-		young++;
-		priv->mm_stats[MM_LEAF_YOUNG]++;
+		young += nr;
+		priv->mm_stats[MM_LEAF_YOUNG] += nr;
 
-		if (pte_dirty(pte[i]) && !PageDirty(page) &&
+		page = compound_head(page);
+
+		if (pte_dirty(ptent) && !PageDirty(page) &&
 		    !(PageAnon(page) && PageSwapBacked(page) && !PageSwapCache(page)))
 			set_page_dirty(page);
 
@@ -4326,7 +4358,7 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
  * to the PTE table to the Bloom filter. This process is a feedback loop from
  * the eviction to the aging.
  */
-void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
+void lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr)
 {
 	int i;
 	pte_t *pte;
@@ -4336,6 +4368,7 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	struct page *page = pvmw->page;
 	struct lru_gen_mm_walk *walk;
 	int young = 0;
+	unsigned int batch;
 	unsigned long bitmap[BITS_TO_LONGS(MIN_LRU_BATCH)] = {};
 	struct vm_area_struct *vma = pvmw->vma;
 	bool can_swap = !page_is_file_cache(page);
@@ -4378,26 +4411,47 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	rcu_read_lock();
 	arch_enter_lazy_mmu_mode();
 
-	for (i = 0, addr = start; addr != end; i++, addr += PAGE_SIZE) {
+	for (i = 0, addr = start; addr != end;
+	     i += batch, addr += batch * PAGE_SIZE) {
 		unsigned long pfn;
+		pte_t ptent = pte[i];
 
-		pfn = get_pte_pfn(pte[i], vma, addr);
+		batch = 1;
+
+		pfn = get_pte_pfn(ptent, vma, addr);
 		if (pfn == -1)
-			continue;
-
-		if (!pte_young(pte[i]))
 			continue;
 
 		page = get_pfn_page(pfn, memcg, pgdat);
 		if (!page)
 			continue;
 
-		if (!ptep_test_and_clear_young(vma, addr, pte + i))
-			VM_WARN_ON_ONCE(true);
+		if (PageCompound(page)) {
+			unsigned int max_nr = (end - addr) >> PAGE_SHIFT;
 
-		young++;
+			batch = page_pte_batch_flags(page, pte + i, &ptent,
+						     max_nr,
+						     PAGE_BATCH_MERGE_YOUNG_DIRTY);
 
-		if (pte_dirty(pte[i]) && !PageDirty(page) &&
+			/*
+			 * The PTE the rmap walker stopped at carries its
+			 * batch size in @nr; never exceed it there.
+			 */
+			if (addr == pvmw->address && nr > 1)
+				batch = min(batch, nr);
+		}
+
+		if (!test_and_clear_young_ptes(vma, addr, pte + i, batch)) {
+			if (pte_young(ptent))
+				VM_WARN_ON_ONCE(true);
+			continue;
+		}
+
+		young += batch;
+
+		page = compound_head(page);
+
+		if (pte_dirty(ptent) && !PageDirty(page) &&
 		    !(PageAnon(page) && PageSwapBacked(page) && !PageSwapCache(page)))
 			set_page_dirty(page);
 
