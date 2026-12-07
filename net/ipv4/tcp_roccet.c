@@ -33,19 +33,6 @@
 #include <net/tcp.h>
 #include <vdso/time64.h>
 
-#ifndef tcp_snd_cwnd
-static inline u32 tcp_snd_cwnd(const struct tcp_sock *tp)
-{
-	return tp->snd_cwnd;
-}
-#endif
-
-#ifndef tcp_snd_cwnd_set
-static inline void tcp_snd_cwnd_set(struct tcp_sock *tp, u32 val)
-{
-	tp->snd_cwnd = val;
-}
-#endif
 
 /* Scale factor beta calculation (max_cwnd = snd_cwnd * beta) */
 #define BICTCP_BETA_SCALE 1024
@@ -1324,7 +1311,8 @@ static void roccet_drain_update(struct sock *sk, u32 now)
 	}
 }
 
-static void roccet_control(struct sock *sk, const struct rate_sample *rs)
+static void roccet_control(struct sock *sk, u32 ack, int flag,
+			     const struct rate_sample *rs)
 {
 	struct roccettcp *ca = inet_csk_ca(sk);
 
