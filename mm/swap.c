@@ -456,10 +456,20 @@ static void __lru_cache_add(struct page *page)
 {
 	struct pagevec *pvec = &get_cpu_var(lru_add_pvec);
 
-	/* see the comment in lru_gen_add_page() */
+	/*
+	 * For refaulted workingset pages, set PG_active so they
+	 * can be added to active generations.
+	 * For prefaulted file pages, mark_page_accessed() sets
+	 * PG_referenced so lru_gen_page_seq() places them into
+	 * the second oldest generation.
+	 */
 	if (lru_gen_enabled() && !PageUnevictable(page) && !PageActive(page) &&
-	    lru_gen_in_fault() && !(current->flags & PF_MEMALLOC))
-		SetPageActive(page);
+	    lru_gen_in_fault() && !(current->flags & PF_MEMALLOC)) {
+		if (PageWorkingset(page))
+			SetPageActive(page);
+		else if (!PageReferenced(page))
+			mark_page_accessed(page);
+	}
 
 	get_page(page);
 	if (!pagevec_add(pvec, page) || PageCompound(page))

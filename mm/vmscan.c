@@ -1068,7 +1068,11 @@ static bool lru_gen_set_refs(struct page *page, unsigned long vm_flags)
 		return false;
 	}
 
-	set_mask_bits(&page->flags, LRU_REFS_FLAGS, BIT(PG_workingset));
+	/* Promote on second access */
+	if (page_lru_refs(page) > 1)
+		set_mask_bits(&page->flags, LRU_REFS_FLAGS, BIT(PG_workingset));
+	else
+		mark_page_accessed(page);
 	return true;
 }
 #else
