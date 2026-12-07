@@ -3195,6 +3195,10 @@ done:
 	if (*iter || last)
 		reset_mm_stats(lruvec, walk, last);
 
+	/* Grab a reference for the caller; dropped on the next iteration. */
+	if (mm)
+		mmgrab(mm);
+
 	spin_unlock(&mm_list->lock);
 
 	if (mm && first)
