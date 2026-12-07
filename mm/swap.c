@@ -394,7 +394,7 @@ static bool page_clear_refs(struct page *page)
 
 	set_mask_bits(&page->flags, LRU_REFS_FLAGS | BIT(PG_workingset), 0);
 
-	lrugen = &page_lruvec(page)->lrugen;
+	lrugen = &mem_cgroup_page_lruvec(page, page_pgdat(page))->lrugen;
 	/* whether can do without shuffling under the LRU lock */
 	return gen == lru_gen_from_seq(READ_ONCE(lrugen->min_seq[type]));
 }
