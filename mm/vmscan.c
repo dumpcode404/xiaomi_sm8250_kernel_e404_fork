@@ -4945,7 +4945,13 @@ retry:
 			continue;
 		}
 
-		/* don't add rejected pages to the oldest generation */
+		/*
+		 * See the comments on LRU_REFS_FLAGS.
+		 *
+		 * The rejected pages are never added to the oldest generation,
+		 * so this effectively promotes them by at least one generation.
+		 */
+		set_mask_bits(&page->flags, LRU_REFS_MASK, 0);
 		if (lru_gen_page_seq(lruvec, page, false) == min_seq[type])
 			set_mask_bits(&page->flags, LRU_REFS_FLAGS, BIT(PG_active));
 	}
