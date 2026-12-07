@@ -334,8 +334,6 @@ struct page_vma_mapped_walk;
  */
 #define LRU_REFS_FLAGS		(LRU_REFS_MASK | BIT(PG_referenced))
 
-#define MIN_SWAPPINESS		0
-#define MAX_SWAPPINESS		200
 
 #ifdef CONFIG_LRU_GEN
 
