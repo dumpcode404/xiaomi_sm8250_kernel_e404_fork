@@ -4467,7 +4467,6 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 		       int tier_idx)
 {
 	bool success;
-	bool dirty, writeback;
 	int gen = page_lru_gen(page);
 	int type = page_is_file_cache(page);
 	int zone = page_zonenum(page);
@@ -4518,22 +4517,6 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 		return true;
 	}
 
-	/* waiting for writeback */
-	dirty = PageDirty(page);
-	writeback = PageWriteback(page);
-	if (type == LRU_GEN_FILE && dirty) {
-		sc->nr.file_taken += delta;
-		if (!writeback)
-			sc->nr.unqueued_dirty += delta;
-	}
-
-	if (writeback ||
-	    (type == LRU_GEN_FILE && dirty)) {
-		gen = page_inc_gen(lruvec, page, true);
-		list_move(&page->lru, &lrugen->lists[gen][type][zone]);
-		return true;
-	}
-
 	return false;
 }
 
@@ -4552,9 +4535,6 @@ static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_c
 	/* see the comment on LRU_REFS_FLAGS */
 	if (!PageReferenced(page))
 		set_mask_bits(&page->flags, LRU_REFS_MASK, 0);
-
-	/* for shrink_page_list() */
-	ClearPageReclaim(page);
 
 	success = lru_gen_del_page(lruvec, page, true);
 	VM_WARN_ON_ONCE_PAGE(!success, page);
