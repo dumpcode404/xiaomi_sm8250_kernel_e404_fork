@@ -173,6 +173,14 @@
 #define EVICTION_MASK	(~0UL >> EVICTION_SHIFT)
 
 /*
+ * Upstream keeps SWP_TB_COUNT_BITS in mm/swap_table.h; this tree has no
+ * swap table header, so define the shift locally (value 4, as upstream).
+ */
+#define SWAP_COUNT_SHIFT	4
+#define EVICTION_SHIFT_ANON	(EVICTION_SHIFT + SWAP_COUNT_SHIFT)
+#define EVICTION_MASK_ANON	(~0UL >> EVICTION_SHIFT_ANON)
+
+/*
  * Eviction timestamps need to be able to cover the full range of
  * actionable refaults. However, bits are tight in the xarray
  * entry, and after storing the identifier for the lruvec there might
@@ -180,12 +188,12 @@
  * that case, we have to sacrifice granularity for distance, and group
  * evictions into coarser buckets by shaving off lower timestamp bits.
  */
-static unsigned int bucket_order __read_mostly;
+static unsigned int bucket_order[ANON_AND_FILE] __read_mostly;
 
 static void *pack_shadow(int memcgid, pg_data_t *pgdat, unsigned long eviction,
-			 bool workingset)
+			 bool workingset, bool file)
 {
-	eviction &= EVICTION_MASK;
+	eviction &= file ? EVICTION_MASK : EVICTION_MASK_ANON;
 	eviction = (eviction << MEM_CGROUP_ID_SHIFT) | memcgid;
 	eviction = (eviction << NODES_SHIFT) | pgdat->node_id;
 	eviction = (eviction << 1) | workingset;
@@ -241,7 +249,7 @@ void *lru_gen_eviction(struct page *page)
 	hist = lru_hist_from_seq(min_seq);
 	atomic_long_add(delta, &lrugen->evicted[hist][type][tier]);
 
-	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, workingset);
+	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, workingset, type);
 }
 
 void lru_gen_refault(struct page *page, void *shadow)
@@ -274,7 +282,7 @@ void lru_gen_refault(struct page *page, void *shadow)
 
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
 	max_seq = READ_ONCE(lrugen->max_seq);
-	max_seq &= EVICTION_MASK >> LRU_REFS_WIDTH;
+	max_seq &= (type ? EVICTION_MASK : EVICTION_MASK_ANON) >> LRU_REFS_WIDTH;
 
 	recent = (max_seq > (token >> LRU_REFS_WIDTH) ?
 		  max_seq - (token >> LRU_REFS_WIDTH) :
@@ -294,11 +302,14 @@ void lru_gen_refault(struct page *page, void *shadow)
 	tier = lru_tier_from_refs(refs, workingset);
 	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
 
-	/* see page_add_lru_to_lruvec() where page_set_active() will be called */
-	if (lru_gen_in_fault())
-		mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
-
 	if (workingset) {
+		/*
+		 * see __lru_cache_add() where SetPageActive() will be
+		 * called for workingset pages
+		 */
+		if (lru_gen_in_fault())
+			mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
+
 		SetPageWorkingset(page);
 		mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
 	} else
@@ -336,8 +347,9 @@ void *workingset_eviction(struct address_space *mapping, struct page *page)
 
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	eviction = atomic_long_inc_return(&lruvec->inactive_age);
-	eviction >>= bucket_order;
-	return pack_shadow(memcgid, pgdat, eviction, PageWorkingset(page));
+	eviction >>= bucket_order[page_is_file_cache(page)];
+	return pack_shadow(memcgid, pgdat, eviction, PageWorkingset(page),
+			   page_is_file_cache(page));
 }
 
 /**
@@ -366,7 +378,7 @@ void workingset_refault(struct page *page, void *shadow)
 	}
 
 	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, &workingset);
-	eviction <<= bucket_order;
+	eviction <<= bucket_order[page_is_file_cache(page)];
 
 	rcu_read_lock();
 	/*
@@ -408,7 +420,9 @@ void workingset_refault(struct page *page, void *shadow)
 	 * longest time, so the occasional inappropriate activation
 	 * leading to pressure on the active list is not a problem.
 	 */
-	refault_distance = (refault - eviction) & EVICTION_MASK;
+	refault_distance = ((refault - eviction) &
+			    (page_is_file_cache(page) ? EVICTION_MASK :
+							EVICTION_MASK_ANON));
 
 	inc_lruvec_state(lruvec, WORKINGSET_REFAULT);
 
@@ -633,11 +647,11 @@ static struct lock_class_key shadow_nodes_key;
 
 static int __init workingset_init(void)
 {
-	unsigned int timestamp_bits;
+	unsigned int timestamp_bits, timestamp_bits_anon;
 	unsigned int max_order;
 	int ret;
 
-	BUILD_BUG_ON(BITS_PER_LONG < EVICTION_SHIFT);
+	BUILD_BUG_ON(BITS_PER_LONG < EVICTION_SHIFT_ANON);
 	/*
 	 * Calculate the eviction bucket size to cover the longest
 	 * actionable refault distance, which is currently half of
@@ -646,11 +660,15 @@ static int __init workingset_init(void)
 	 * double the initial memory by using totalram_pages as-is.
 	 */
 	timestamp_bits = BITS_PER_LONG - EVICTION_SHIFT;
+	timestamp_bits_anon = BITS_PER_LONG - EVICTION_SHIFT_ANON;
 	max_order = fls_long(totalram_pages - 1);
 	if (max_order > timestamp_bits)
-		bucket_order = max_order - timestamp_bits;
-	pr_info("workingset: timestamp_bits=%d max_order=%d bucket_order=%u\n",
-	       timestamp_bits, max_order, bucket_order);
+		bucket_order[LRU_GEN_FILE] = max_order - timestamp_bits;
+	if (max_order > timestamp_bits_anon)
+		bucket_order[LRU_GEN_ANON] = max_order - timestamp_bits_anon;
+	pr_info("workingset: timestamp_bits=%d (anon: %d) max_order=%d bucket_order=%u (anon: %d)\n",
+	       timestamp_bits, timestamp_bits_anon, max_order,
+	       bucket_order[LRU_GEN_FILE], bucket_order[LRU_GEN_ANON]);
 
 	ret = prealloc_shrinker(&workingset_shadow_shrinker);
 	if (ret)

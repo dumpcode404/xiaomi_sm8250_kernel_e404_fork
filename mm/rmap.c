@@ -812,8 +812,9 @@ static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
 
 		if (pvmw.pte) {
 			unsigned int nr = 1;
+			pte_t pteval = *pvmw.pte;
 
-			if (PageCompound(page)) {
+			if (pte_present(pteval) && PageCompound(page)) {
 				unsigned long end_addr = pmd_addr_end(address,
 								      vma->vm_end);
 				unsigned int max_nr = (end_addr - address) >> PAGE_SHIFT;
@@ -829,21 +830,34 @@ static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
 			 * look-around optimization.
 			 */
 			if (lru_gen_enabled() && !lru_gen_switching() &&
-			    pte_young(*pvmw.pte) && vma_has_recency(vma)) {
+			    pte_present(pteval) && pte_young(pteval) &&
+			    vma_has_recency(vma)) {
 				lru_gen_look_around(&pvmw, nr);
 				referenced++;
 			}
 
-			if (clear_flush_young_ptes_notify(vma, address,
-							  pvmw.pte, nr)) {
+			if (pte_present(pteval)) {
+				if (clear_flush_young_ptes_notify(vma, address,
+								  pvmw.pte, nr)) {
+					/*
+					 * Don't treat a reference through
+					 * a sequentially or randomly read mapping as
+					 * such (no temporal locality). If the page
+					 * has been used in another mapping, we will
+					 * catch it; if this other mapping is already
+					 * gone, the unmap path will have set
+					 * PG_referenced or activated the page.
+					 */
+					if (likely(vma_has_recency(vma)))
+						referenced++;
+				}
+			} else if (mmu_notifier_clear_flush_young(vma->vm_mm, address,
+								  address + nr * PAGE_SIZE)) {
 				/*
-				 * Don't treat a reference through
-				 * a sequentially or randomly read mapping as
-				 * such (no temporal locality). If the page
-				 * has been used in another mapping, we will
-				 * catch it; if this other mapping is already
-				 * gone, the unmap path will have set
-				 * PG_referenced or activated the page.
+				 * PFN swap PTEs, such as device-exclusive ones, that
+				 * actually map pages are "old" from a CPU
+				 * perspective. The MMU notifier takes care of
+				 * any device aspects.
 				 */
 				if (likely(vma_has_recency(vma)))
 					referenced++;

@@ -4,6 +4,7 @@
 
 #include <linux/huge_mm.h>
 #include <linux/swap.h>
+#include <linux/folio_compat.h>
 
 /**
  * page_is_file_cache - should the page be on a file LRU or anon LRU?
@@ -253,7 +254,7 @@ static inline unsigned long lru_gen_page_seq(struct lruvec *lruvec, struct page 
 		  (PageDirty(page) || PageWriteback(page))))
 		gen = MIN_NR_GENS;
 	else
-		gen = MAX_NR_GENS - PageWorkingset(page);
+		gen = MAX_NR_GENS - (PageWorkingset(page) || PageReferenced(page));
 
 	return max(READ_ONCE(lrugen->max_seq) - gen + 1, READ_ONCE(lrugen->min_seq[type]));
 }
@@ -309,6 +310,25 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
 	return true;
 }
 
+/**
+ * page_migrate_lru_refs - copy the reference state to a new page
+ * @new: the destination page
+ * @old: the source page
+ *
+ * Transfer the reference state to @new during migration: the MGLRU
+ * refs count, including PG_referenced, or just PG_referenced for the
+ * active/inactive LRU. (Page-based counterpart of upstream
+ * folio_migrate_lru_refs(); struct folio is the folio_compat page
+ * overlay in this tree.)
+ */
+static inline void page_migrate_lru_refs(struct page *new, const struct page *old)
+{
+	unsigned long refs = READ_ONCE(old->flags) & LRU_REFS_MASK;
+
+	BUILD_BUG_ON(LRU_REFS_MASK & BIT(PG_referenced));
+	set_mask_bits(&new->flags, LRU_REFS_MASK, refs);
+}
+
 #else
 
 static inline bool lru_gen_enabled(void)
@@ -336,6 +356,12 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
 	return false;
 }
 
+static inline void page_migrate_lru_refs(struct page *new, const struct page *old)
+{
+	if (PageReferenced(old))
+		SetPageReferenced(new);
+}
+
 #endif /* CONFIG_LRU_GEN */
 
 static __always_inline void add_page_to_lru_list(struct page *page,
@@ -360,6 +386,18 @@ static __always_inline void add_page_to_lru_list_tail(struct page *page,
 
 	update_lru_size(lruvec, lru, page_zonenum(page), hpage_nr_pages(page));
 	list_add_tail(&page->lru, &lruvec->lists[lru]);
+}
+
+static __always_inline void add_folio_to_lru_list(struct folio *folio,
+					struct lruvec *lruvec)
+{
+	add_page_to_lru_list(folio_page(folio, 0), lruvec);
+}
+
+static __always_inline void add_folio_to_lru_list_tail(struct folio *folio,
+					struct lruvec *lruvec)
+{
+	add_page_to_lru_list_tail(folio_page(folio, 0), lruvec);
 }
 
 static __always_inline void del_page_from_lru_list(struct page *page,
