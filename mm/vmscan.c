@@ -4915,6 +4915,7 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 {
 	struct blk_plug plug;
 	bool need_aging = false;
+	bool should_age = false;
 	bool need_swapping = false;
 	long nr_batch, nr_to_scan;
 	unsigned long reclaimed = sc->nr_reclaimed;
@@ -4948,16 +4949,17 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 
 		if (should_run_aging(lruvec, max_seq, sc, swappiness)) {
 			need_aging = true;
+			should_age = true;
 			/*
 			 * E404: direct reclaim must not stall on mm-list
 			 * walks from aging; leave aging to kswapd's
 			 * age_lruvec() and evict already-aged gens here.
+			 * Either way, fall through and evict (at least one
+			 * batch) instead of aborting right after aging.
 			 */
 			if (!current_is_kswapd())
 				goto evict;
 			try_to_inc_max_seq(lruvec, max_seq, swappiness, false);
-			/* stop scanning as it's low on cold folios */
-			break;
 		}
 evict:
 		nr_batch = min(nr_to_scan, (long)MIN_LRU_BATCH);
@@ -4966,6 +4968,15 @@ evict:
 			break;
 
 		if (should_abort_scan(lruvec, max_seq, sc, need_swapping))
+			break;
+
+		/*
+		 * Root reclaim needs rotation when low on cold folios for
+		 * better fairness. Cgroup reclaim gets fairness from the
+		 * iterator. (4.19 has no root_reclaim() helper; inline it.)
+		 */
+		if ((!sc->target_mem_cgroup ||
+		     mem_cgroup_is_root(sc->target_mem_cgroup)) && should_age)
 			break;
 
 		nr_to_scan -= delta;
