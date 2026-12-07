@@ -4960,7 +4960,7 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 			break;
 		}
 evict:
-		nr_batch = min(nr_to_scan, (long)MAX_LRU_BATCH);
+		nr_batch = min(nr_to_scan, (long)MIN_LRU_BATCH);
 		delta = evict_pages(nr_batch, lruvec, sc, swappiness, &need_swapping);
 		if (!delta)
 			break;
