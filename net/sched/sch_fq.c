@@ -717,6 +717,12 @@ static int fq_change(struct Qdisc *sch, struct nlattr *opt,
 	if (err < 0)
 		return err;
 
+	if (tb[TCA_FQ_INITIAL_QUANTUM] &&
+	    nla_get_u32(tb[TCA_FQ_INITIAL_QUANTUM]) > INT_MAX) {
+		NL_SET_ERR_MSG_MOD(extack, "invalid initial quantum");
+		return -EINVAL;
+	}
+
 	sch_tree_lock(sch);
 
 	fq_log = q->fq_trees_log;
@@ -897,7 +903,7 @@ static int fq_dump_stats(struct Qdisc *sch, struct gnet_dump *d)
 	return gnet_stats_copy_app(d, &st, sizeof(st));
 }
 
-static struct Qdisc_ops fq_qdisc_ops __read_mostly = {
+struct Qdisc_ops fq_qdisc_ops __read_mostly = {
 	.id		=	"fq",
 	.priv_size	=	sizeof(struct fq_sched_data),
 

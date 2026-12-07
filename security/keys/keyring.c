@@ -559,6 +559,12 @@ static int keyring_search_iterator(const void *object, void *iterator_data)
 		return 0;
 	}
 
+	/* A key the caller did not ask for must not decide the result. */
+	if (!ctx->match_data.cmp(key, &ctx->match_data)) {
+		kleave(" = 0 [!match]");
+		return 0;
+	}
+
 	/* skip invalidated, revoked and expired keys */
 	if (ctx->flags & KEYRING_SEARCH_DO_STATE_CHECK) {
 		time64_t expiry = READ_ONCE(key->expiry);
@@ -576,12 +582,6 @@ static int keyring_search_iterator(const void *object, void *iterator_data)
 			kleave(" = %d [expire]", ctx->skipped_ret);
 			goto skipped;
 		}
-	}
-
-	/* keys that don't match */
-	if (!ctx->match_data.cmp(key, &ctx->match_data)) {
-		kleave(" = 0 [!match]");
-		return 0;
 	}
 
 	/* key must have search permissions */
@@ -1393,6 +1393,7 @@ EXPORT_SYMBOL(key_link);
 int key_unlink(struct key *keyring, struct key *key)
 {
 	struct assoc_array_edit *edit;
+	const void *object;
 	int ret;
 
 	key_check(keyring);
@@ -1402,6 +1403,13 @@ int key_unlink(struct key *keyring, struct key *key)
 		return -ENOTDIR;
 
 	down_write(&keyring->sem);
+
+	object = assoc_array_find(&keyring->keys, &keyring_assoc_array_ops,
+				  &key->index_key);
+	if (!object || keyring_ptr_to_key(object) != key) {
+		ret = -ENOENT;
+		goto error;
+	}
 
 	edit = assoc_array_delete(&keyring->keys, &keyring_assoc_array_ops,
 				  &key->index_key);
