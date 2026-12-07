@@ -92,11 +92,7 @@ jobs:
           export ARCH=arm64
           export SUBARCH=arm64
 
-          CONFIGS="vendor/munch_defconfig"
-          if [ -f arch/arm64/configs/vendor/mglru.config ]; then
-            CONFIGS="$CONFIGS vendor/mglru.config"
-          fi
-          make O=out $CONFIGS
+          make O=out vendor/munch_defconfig
 
           make -j$(nproc) \
             O=out \
