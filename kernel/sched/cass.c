@@ -474,6 +474,14 @@ static int cass_select_task_rq(struct task_struct *p, int prev_cpu,
 	if (wake_flags & WF_EXEC)
 		return prev_cpu;
 
+	if (!rt && (wake_flags & WF_CURRENT_CPU)) {
+		int this_cpu = raw_smp_processor_id();
+
+		if (cpumask_test_cpu(this_cpu, &p->cpus_allowed) &&
+		    cpu_active(this_cpu))
+			return this_cpu;
+	}
+
 	/* cass_best_cpu() needs the CFS task's utilization, so sync it up */
 	if (!rt && !(wake_flags & WF_FORK))
 		sync_entity_load_avg(&p->se);
