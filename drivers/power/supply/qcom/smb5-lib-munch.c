@@ -47,10 +47,6 @@ bool off_charge_flag;
 static bool first_boot_flag;
 static int bypass_charging = 0;
 
-/* engage the existing bypass state after this long at 100% FULL */
-#define AUTO_BYPASS_FULL_DELAY_SEC	(5 * 60)
-#define AUTO_BYPASS_POLL_SEC		30
-
 static void update_sw_icl_max(struct smb_charger *chg, int pst);
 static int smblib_get_prop_typec_mode(struct smb_charger *chg);
 static int smblib_dc_therm_charging(struct smb_charger *chg,
@@ -3179,11 +3175,6 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 {
 	int rc = 0;
 
-	/* manual input_suspend write overrides the auto bypass trigger */
-	chg->auto_bypass_active = false;
-	chg->auto_bypass_since = 0;
-	cancel_delayed_work_sync(&chg->auto_bypass_work);
-
 	/* vote 0mA when suspended */
 	rc = vote(chg->usb_icl_votable, USER_VOTER, false, 0);
 	if (rc < 0) {
@@ -3218,70 +3209,6 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 
 	power_supply_changed(chg->batt_psy);
 	return rc;
-}
-
-/*
- * Auto bypass charging: once the charger has terminated at 100%
- * continuously for AUTO_BYPASS_FULL_DELAY_SEC, engage the same bypass
- * state a manual input_suspend=2 write sets (bypass_charging=1 with
- * BYPASS_VOTER clear). The trigger re-arms on every termination IRQ
- * and polls every AUTO_BYPASS_POLL_SEC while full; it releases the
- * bypass as soon as the charge is no longer terminated at 100%
- * (resume charging, capacity drop, or adapter removal). A manual
- * input_suspend write disarms it (see smblib_set_prop_input_suspend).
- */
-static void smblib_auto_bypass_work(struct work_struct *work)
-{
-	struct smb_charger *chg = container_of(work, struct smb_charger,
-						auto_bypass_work.work);
-	u8 stat;
-	int rc;
-	bool full = false;
-
-	if (!chg->batt_psy) {
-		schedule_delayed_work(&chg->auto_bypass_work,
-				      AUTO_BYPASS_POLL_SEC * HZ);
-		return;
-	}
-
-	rc = smblib_read(chg, BATTERY_CHARGER_STATUS_1_REG, &stat);
-	if (!rc && (stat & BATTERY_CHARGER_STATUS_MASK) == TERMINATE_CHARGE &&
-	    chg->capacity >= 100 && chg->power_good_en)
-		full = true;
-
-	if (!full) {
-		chg->auto_bypass_since = 0;
-		if (chg->auto_bypass_active) {
-			chg->auto_bypass_active = false;
-			bypass_charging = 0;
-			vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
-			power_supply_changed(chg->batt_psy);
-			smblib_dbg(chg, PR_OEM, "auto bypass charging off\n");
-		}
-		return;
-	}
-
-	if (!chg->auto_bypass_since)
-		chg->auto_bypass_since = jiffies;
-
-	if (!chg->auto_bypass_active &&
-	    time_after_eq(jiffies, chg->auto_bypass_since +
-			  AUTO_BYPASS_FULL_DELAY_SEC * HZ)) {
-		rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
-		if (rc < 0) {
-			smblib_err(chg, "auto bypass vote rc=%d\n", rc);
-		} else {
-			bypass_charging = 1;
-			chg->auto_bypass_active = true;
-			power_supply_changed(chg->batt_psy);
-			smblib_dbg(chg, PR_OEM,
-				   "auto bypass charging on (100%% full for %d min)\n",
-				   AUTO_BYPASS_FULL_DELAY_SEC / 60);
-		}
-	}
-
-	schedule_delayed_work(&chg->auto_bypass_work,
-			      AUTO_BYPASS_POLL_SEC * HZ);
 }
 
 int smblib_set_prop_battery_input_suspend(struct smb_charger *chg,
@@ -7837,7 +7764,6 @@ irqreturn_t chg_state_change_irq_handler(int irq, void *data)
 		smblib_dbg(chg, PR_OEM, "full delay clear dc wake lock\n");
 		schedule_delayed_work(&chg->wireless_full_delay_work,
 				msecs_to_jiffies(WIRELESS_DELAY_WAKE_MS));
-		schedule_delayed_work(&chg->auto_bypass_work, 0);
 	}
 	power_supply_changed(chg->batt_psy);
 	return IRQ_HANDLED;
@@ -12734,9 +12660,6 @@ int smblib_init(struct smb_charger *chg)
 	INIT_DELAYED_WORK(&chg->after_ffc_chg_en_work, smblib_after_ffc_chg_en_work);
 	INIT_DELAYED_WORK(&chg->dc_plug_out_delay_work, smblib_dc_plug_out_work);
 	INIT_DELAYED_WORK(&chg->wireless_full_delay_work, smblib_wireless_delay_work);
-	INIT_DELAYED_WORK(&chg->auto_bypass_work, smblib_auto_bypass_work);
-	schedule_delayed_work(&chg->auto_bypass_work,
-			      AUTO_BYPASS_POLL_SEC * HZ);
 	INIT_DELAYED_WORK(&chg->report_soc_decimal_work, smblib_report_soc_decimal_work);
 	INIT_DELAYED_WORK(&chg->step_charge_notify_work, smblib_step_charge_notify_work);
 	INIT_DELAYED_WORK(&chg->cc_un_compliant_charge_work, smblib_cc_un_compliant_charge_work);
@@ -12932,7 +12855,6 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->raise_qc3_vbus_work);
 		cancel_delayed_work_sync(&chg->conn_therm_work);
 		cancel_delayed_work_sync(&chg->report_soc_decimal_work);
-		cancel_delayed_work_sync(&chg->auto_bypass_work);
 		cancel_delayed_work_sync(&chg->cc_un_compliant_charge_work);
 		cancel_delayed_work_sync(&chg->step_charge_notify_work);
 		cancel_delayed_work_sync(&chg->clean_cp_to_sw_work);
