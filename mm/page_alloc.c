@@ -337,11 +337,11 @@ int watermark_boost_factor __read_mostly;
 int watermark_boost_factor __read_mostly = 0;
 #endif
 int watermark_scale_factor = 200;
-/* E404: defrag_mode on by default (upstream default is 0); the whole
- * point of the backport is keeping whole pageblocks available, and
- * it stays runtime-tunable via /proc/sys/vm/defrag_mode.
+/* E404: defrag_mode default off for the lightweight mm setup
+ * (THP disabled; see the defconfig commit). It stays runtime-
+ * tunable via /proc/sys/vm/defrag_mode.
  */
-int defrag_mode = 1;
+int defrag_mode;
 
 /*
  * Extra memory for the system to try freeing. Used to temporarily
