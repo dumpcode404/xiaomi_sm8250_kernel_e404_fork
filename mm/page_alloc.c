@@ -3663,6 +3663,25 @@ static inline bool zone_watermark_fast(struct zone *z, unsigned int order,
 					free_pages);
 }
 
+/*
+ * E404: kept although upstream 38448181459e removed it, because
+ * drivers/staging/android/ion/ion_page_pool.c is a second caller
+ * upstream does not have (pgdat_balanced no longer uses it).
+ */
+bool zone_watermark_ok_safe(struct zone *z, unsigned int order,
+			unsigned long mark, int classzone_idx)
+{
+	long free_pages = zone_page_state(z, NR_FREE_PAGES);
+
+	if (z->percpu_drift_mark && free_pages < z->percpu_drift_mark)
+		free_pages = zone_page_state_snapshot(z, NR_FREE_PAGES);
+
+	return __zone_watermark_ok(z, order, mark, classzone_idx, 0,
+								free_pages);
+}
+EXPORT_SYMBOL_GPL(zone_watermark_ok_safe);
+
+
 
 #ifdef CONFIG_NUMA
 static bool zone_allows_reclaim(struct zone *local_zone, struct zone *zone)
