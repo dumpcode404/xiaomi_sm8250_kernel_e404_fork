@@ -4405,9 +4405,12 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 }
 
 /* to protect the working set of the last N jiffies
- * E404: default 0 on mobile to avoid aging stalls under
- * medium-high pressure (stutter). Tunable via
- * /sys/kernel/mm/lru_gen/min_ttl_ms if working set needs protection.
+ * E404: default 1000 ms, set in init_lru_gen(). The previous
+ * default of 0 (no working-set protection) was chosen to avoid
+ * aging stalls under medium-high pressure; 1000 ms was confirmed
+ * by the device owner at runtime (allocstall/compaction counters
+ * stayed healthy with proactive compaction enabled). Still
+ * tunable via /sys/kernel/mm/lru_gen/min_ttl_ms.
  */
 static unsigned long lru_gen_min_ttl __read_mostly = 0;
 
@@ -5837,6 +5840,7 @@ static int __init init_lru_gen(void)
 {
 	BUILD_BUG_ON(MIN_NR_GENS + 1 >= MAX_NR_GENS);
 	BUILD_BUG_ON(BIT(LRU_GEN_WIDTH) <= MAX_NR_GENS);
+	WRITE_ONCE(lru_gen_min_ttl, msecs_to_jiffies(1000));
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
 		pr_err("lru_gen: failed to create sysfs group\n");
 
