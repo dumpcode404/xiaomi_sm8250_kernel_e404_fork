@@ -4106,7 +4106,7 @@ __alloc_pages_direct_compact(gfp_t gfp_mask, unsigned int order,
 	 * of spinning in reclaim alone unproductively.
 	 */
 	if ((alloc_flags & ALLOC_NOFRAGMENT) && ac->migratetype != MIGRATE_MOVABLE)
-		compact_order = max(order, pageblock_order);
+		compact_order = max_t(unsigned int, order, pageblock_order);
 
 	if (!compact_order)
 		return NULL;
@@ -4400,7 +4400,7 @@ __alloc_pages_direct_reclaim(gfp_t gfp_mask, unsigned int order,
 
 	/* Match the slowpath compaction promotion in __alloc_pages_direct_compact */
 	if ((alloc_flags & ALLOC_NOFRAGMENT) && ac->migratetype != MIGRATE_MOVABLE)
-		reclaim_order = max(order, pageblock_order);
+		reclaim_order = max_t(unsigned int, order, pageblock_order);
 
 	*did_some_progress = __perform_reclaim(gfp_mask, reclaim_order, ac);
 	if (unlikely(!(*did_some_progress)))
@@ -4434,7 +4434,7 @@ static void wake_all_kswapds(unsigned int order, gfp_t gfp_mask,
 	unsigned int reclaim_order;
 
 	if (defrag_mode)
-		reclaim_order = max(order, pageblock_order);
+		reclaim_order = max_t(unsigned int, order, pageblock_order);
 	else
 		reclaim_order = order;
 
