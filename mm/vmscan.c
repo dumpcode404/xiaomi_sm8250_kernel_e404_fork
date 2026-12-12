@@ -4405,9 +4405,12 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 }
 
 /* to protect the working set of the last N jiffies
- * E404: default 0 on mobile to avoid aging stalls under
- * medium-high pressure (stutter). Tunable via
- * /sys/kernel/mm/lru_gen/min_ttl_ms if working set needs protection.
+ * E404: default 1000 ms, set in init_lru_gen(). The previous
+ * default of 0 (no working-set protection) was chosen to avoid
+ * aging stalls under medium-high pressure; 1000 ms was confirmed
+ * by the device owner at runtime (allocstall/compaction counters
+ * stayed healthy with proactive compaction enabled). Still
+ * tunable via /sys/kernel/mm/lru_gen/min_ttl_ms.
  */
 static unsigned long lru_gen_min_ttl __read_mostly = 0;
 
@@ -5837,6 +5840,7 @@ static int __init init_lru_gen(void)
 {
 	BUILD_BUG_ON(MIN_NR_GENS + 1 >= MAX_NR_GENS);
 	BUILD_BUG_ON(BIT(LRU_GEN_WIDTH) <= MAX_NR_GENS);
+	WRITE_ONCE(lru_gen_min_ttl, msecs_to_jiffies(1000));
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
 		pr_err("lru_gen: failed to create sysfs group\n");
 
@@ -6053,10 +6057,13 @@ static inline bool should_continue_reclaim(struct pglist_data *pgdat,
 	/* If compaction would go ahead or the allocation would succeed, stop */
 	for (z = 0; z <= sc->reclaim_idx; z++) {
 		struct zone *zone = &pgdat->node_zones[z];
+		unsigned long watermark = min_wmark_pages(zone);
+
 		if (!managed_zone(zone))
 			continue;
 
-		switch (compaction_suitable(zone, sc->order, 0, sc->reclaim_idx)) {
+		switch (compaction_suitable(zone, sc->order, 0, watermark,
+					    sc->reclaim_idx)) {
 		case COMPACT_SUCCESS:
 		case COMPACT_CONTINUE:
 			return false;
@@ -6297,26 +6304,28 @@ static inline bool compaction_ready(struct zone *zone, struct scan_control *sc)
 	if (task_is_critical() && sc->order > PAGE_ALLOC_COSTLY_ORDER)
 		return true;
 
-	suitable = compaction_suitable(zone, sc->order, 0, sc->reclaim_idx);
-	if (suitable == COMPACT_SUCCESS)
-		/* Allocation should succeed already. Don't reclaim. */
+	/* Allocation can already succeed, nothing to do. */
+	if (zone_watermark_ok(zone, sc->order, min_wmark_pages(zone),
+			      sc->reclaim_idx, 0))
 		return true;
-	if (suitable == COMPACT_SKIPPED)
-		/* Compaction cannot yet proceed. Do reclaim. */
-		return false;
 
 	/*
-	 * Compaction is already possible, but it takes time to run and there
-	 * are potentially other callers using the pages just freed. So proceed
-	 * with reclaim to make a buffer of free pages available to give
-	 * compaction a reasonable chance of completing and allocating the page.
-	 * Note that we won't actually reclaim the whole buffer in one attempt
-	 * as the target watermark in should_continue_reclaim() is lower. But if
-	 * we are already above the high+gap watermark, don't reclaim at all.
+	 * Direct reclaim usually targets the min watermark, but
+	 * compaction takes time to run and there are potentially other
+	 * callers using the pages just freed. So target a higher
+	 * buffer to give compaction a reasonable chance of completing
+	 * and allocating the page.
+	 *
+	 * Note that we won't actually reclaim the whole buffer in one
+	 * attempt as the target watermark in should_continue_reclaim()
+	 * is lower. compaction_suitable() checks the buffer internally
+	 * via the passed high watermark plus the compaction gap.
 	 */
-	watermark = high_wmark_pages(zone) + compact_gap(sc->order);
+	watermark = high_wmark_pages(zone);
+	suitable = compaction_suitable(zone, sc->order, 0, watermark,
+				       sc->reclaim_idx);
 
-	return zone_watermark_ok_safe(zone, 0, watermark, sc->reclaim_idx);
+	return suitable != COMPACT_SKIPPED;
 }
 
 /*
@@ -6865,13 +6874,49 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
 	 * meet watermarks.
 	 */
 	for (i = 0; i <= classzone_idx; i++) {
+		enum zone_stat_item item;
+		unsigned long free_pages;
+
 		zone = pgdat->node_zones + i;
 
 		if (!managed_zone(zone))
 			continue;
 
 		mark = high_wmark_pages(zone);
-		if (zone_watermark_ok_safe(zone, order, mark, classzone_idx))
+
+		/*
+		 * In defrag_mode, watermarks must be met in whole
+		 * blocks to avoid polluting allocator fallbacks.
+		 *
+		 * However, kswapd usually cannot accomplish this on
+		 * its own and needs kcompactd support. Once it's
+		 * reclaimed a compaction gap, and kswapd_shrink_node
+		 * has dropped order, simply ensure there are enough
+		 * base pages for compaction, wake kcompactd & sleep.
+		 */
+		if (defrag_mode && order)
+			item = NR_FREE_PAGES_BLOCKS;
+		else
+			item = NR_FREE_PAGES;
+
+		/*
+		 * When there is a high number of CPUs in the system,
+		 * the cumulative error from the vmstat per-cpu cache
+		 * can blur the line between the watermarks. In that
+		 * case, be safe and get an accurate snapshot.
+		 *
+		 * TODO: NR_FREE_PAGES_BLOCKS moves in steps of
+		 * pageblock_nr_pages, while the vmstat pcp threshold
+		 * is limited to 125. On many configurations that
+		 * counter won't actually be per-cpu cached. But keep
+		 * things simple for now; revisit when somebody cares.
+		 */
+		free_pages = zone_page_state(zone, item);
+		if (zone->percpu_drift_mark && free_pages < zone->percpu_drift_mark)
+			free_pages = zone_page_state_snapshot(zone, item);
+
+		if (__zone_watermark_ok(zone, order, mark, classzone_idx,
+					0, free_pages))
 			return true;
 	}
 

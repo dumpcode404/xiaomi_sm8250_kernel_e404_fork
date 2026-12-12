@@ -22,6 +22,7 @@ Currently, these files are in /proc/sys/vm:
 - block_dump
 - compact_memory
 - compact_unevictable_allowed
+- defrag_mode
 - dirty_background_bytes
 - dirty_background_ratio
 - dirty_bytes
@@ -118,6 +119,16 @@ huge pages although processes will also directly compact memory as required.
 
 ==============================================================
 
+defrag_mode
+
+When set to 1, the page allocator tries harder to avoid fragmentation
+and maintain the ability to produce huge pages / higher-order pages.
+
+It is recommended to enable this right after boot, as fragmentation,
+once it occurred, can be long-lasting or even permanent.
+
+==============================================================
+
 compaction_proactiveness
 ========================
 
@@ -131,6 +142,12 @@ belonging to different processes are moved around, which could also lead
 to latency spikes in unsuspecting applications. The kernel employs
 various heuristics to avoid wasting CPU cycles if it detects that
 proactive compaction is not being effective.
+
+Setting the value above 80 will, in addition to lowering the acceptable level
+of fragmentation, make the compaction code more sensitive to increases in
+fragmentation, i.e. compaction will trigger more often, but reduce
+fragmentation by a smaller amount.
+This makes the fragmentation level more stable over time.
 
 Be careful when setting it to extreme values like 100, as that may
 cause excessive background compaction activity.

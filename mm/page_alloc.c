@@ -337,6 +337,11 @@ int watermark_boost_factor __read_mostly;
 int watermark_boost_factor __read_mostly = 0;
 #endif
 int watermark_scale_factor = 200;
+/* E404: defrag_mode default off for the lightweight mm setup
+ * (THP disabled; see the defconfig commit). It stays runtime-
+ * tunable via /proc/sys/vm/defrag_mode.
+ */
+int defrag_mode;
 
 /*
  * Extra memory for the system to try freeing. Used to temporarily
@@ -979,6 +984,11 @@ continue_merging:
 		} else {
 			list_del(&buddy->lru);
 			zone->free_area[order].nr_free--;
+			if (order >= pageblock_order &&
+			    !is_migrate_isolate(migratetype))
+				__mod_zone_page_state(zone,
+						NR_FREE_PAGES_BLOCKS,
+						-(1 << order));
 			rmv_page_order(buddy);
 		}
 		combined_pfn = buddy_pfn & pfn;
@@ -1039,6 +1049,8 @@ done_merging:
 	list_add(&page->lru, &zone->free_area[order].free_list[migratetype]);
 out:
 	zone->free_area[order].nr_free++;
+	if (order >= pageblock_order && !is_migrate_isolate(migratetype))
+		__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS, 1 << order);
 }
 
 /*
@@ -1996,6 +2008,10 @@ static inline void expand(struct zone *zone, struct page *page,
 
 		list_add(&page[size].lru, &area->free_list[migratetype]);
 		area->nr_free++;
+		if (high >= pageblock_order &&
+		    !is_migrate_isolate(migratetype))
+			__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS,
+						1 << high);
 		set_page_order(&page[size], high);
 	}
 }
@@ -2140,6 +2156,10 @@ struct page *__rmqueue_smallest(struct zone *zone, unsigned int order,
 		list_del(&page->lru);
 		rmv_page_order(page);
 		area->nr_free--;
+		if (current_order >= pageblock_order &&
+		    !is_migrate_isolate(migratetype))
+			__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS,
+						-(1 << current_order));
 		expand(zone, page, order, current_order, area, migratetype);
 		set_pcppage_migratetype(page, migratetype);
 		return page;
@@ -2229,6 +2249,17 @@ static int move_freepages(struct zone *zone,
 		}
 
 		order = page_order(page);
+		if (order >= pageblock_order &&
+		    is_migrate_isolate(get_pageblock_migratetype(page)) !=
+		    is_migrate_isolate(migratetype)) {
+			int nr_pages = 1 << order;
+
+			if (!is_migrate_isolate(
+					get_pageblock_migratetype(page)))
+				nr_pages = -nr_pages;
+			__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS,
+					      nr_pages);
+		}
 		list_move(&page->lru,
 			  &zone->free_area[order].free_list[migratetype]);
 		page += 1 << order;
@@ -2452,6 +2483,15 @@ static void steal_suitable_fallback(struct zone *zone, struct page *page,
 
 single_page:
 	area = &zone->free_area[current_order];
+	if (current_order >= pageblock_order &&
+	    is_migrate_isolate(get_pageblock_migratetype(page)) !=
+	    is_migrate_isolate(start_type)) {
+		int nr_pages = 1 << current_order;
+
+		if (!is_migrate_isolate(get_pageblock_migratetype(page)))
+			nr_pages = -nr_pages;
+		__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS, nr_pages);
+	}
 	list_move(&page->lru, &area->free_list[start_type]);
 }
 
@@ -3220,6 +3260,9 @@ int __isolate_free_page(struct page *page, unsigned int order)
 	/* Remove page from free list */
 	list_del(&page->lru);
 	zone->free_area[order].nr_free--;
+	if (order >= pageblock_order && !is_migrate_isolate(mt))
+		__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS,
+					-(1 << order));
 	rmv_page_order(page);
 
 	/*
@@ -3620,6 +3663,11 @@ static inline bool zone_watermark_fast(struct zone *z, unsigned int order,
 					free_pages);
 }
 
+/*
+ * E404: kept although upstream 38448181459e removed it, because
+ * drivers/staging/android/ion/ion_page_pool.c is a second caller
+ * upstream does not have (pgdat_balanced no longer uses it).
+ */
 bool zone_watermark_ok_safe(struct zone *z, unsigned int order,
 			unsigned long mark, int classzone_idx)
 {
@@ -3632,6 +3680,8 @@ bool zone_watermark_ok_safe(struct zone *z, unsigned int order,
 								free_pages);
 }
 EXPORT_SYMBOL_GPL(zone_watermark_ok_safe);
+
+
 
 #ifdef CONFIG_NUMA
 static bool zone_allows_reclaim(struct zone *local_zone, struct zone *zone)
@@ -3661,6 +3711,11 @@ alloc_flags_nofragment(struct zone *zone, gfp_t gfp_mask)
 
 	if (gfp_mask & __GFP_KSWAPD_RECLAIM)
 		alloc_flags |= ALLOC_KSWAPD;
+
+	if (defrag_mode) {
+		alloc_flags |= ALLOC_NOFRAGMENT;
+		return alloc_flags;
+	}
 
 #ifdef CONFIG_ZONE_DMA32
 	if (!zone)
@@ -3741,7 +3796,7 @@ retry:
 			}
 		}
 
-		if (no_fallback && nr_online_nodes > 1 &&
+		if (no_fallback && !defrag_mode && nr_online_nodes > 1 &&
 		    zone != ac->preferred_zoneref->zone) {
 			int local_nid;
 
@@ -3842,7 +3897,7 @@ try_this_zone:
 	 * It's possible on a UMA machine to get through all zones that are
 	 * fragmented. If avoiding fragmentation, reset and try again.
 	 */
-	if (no_fallback) {
+	if (no_fallback && !defrag_mode) {
 		alloc_flags &= ~ALLOC_NOFRAGMENT;
 		goto retry;
 	}
@@ -4036,14 +4091,31 @@ __alloc_pages_direct_compact(gfp_t gfp_mask, unsigned int order,
 	struct page *page = NULL;
 	unsigned long pflags;
 	unsigned int noreclaim_flag;
+	int compact_order = order;
 
-	if (!order)
+	/*
+	 * If fallbacks are not permitted (defrag_mode), we either
+	 * need to reclaim space in a block of matching type, or clear
+	 * out an entire block to allow __rmqueue_claim() to convert.
+	 *
+	 * Reclaim by itself is primarily freeing space in movable
+	 * blocks, since that's where the LRU pages live. So this
+	 * works for movable requests, but not for others.
+	 *
+	 * For those, promote the order to help make blocks, instead
+	 * of spinning in reclaim alone unproductively.
+	 */
+	if ((alloc_flags & ALLOC_NOFRAGMENT) && ac->migratetype != MIGRATE_MOVABLE)
+		compact_order = max_t(unsigned int, order, pageblock_order);
+
+	if (!compact_order)
 		return NULL;
 
 	psi_memstall_enter(&pflags);
 	noreclaim_flag = memalloc_noreclaim_save();
 
-	*compact_result = try_to_compact_pages(gfp_mask, order, alloc_flags, ac,
+	*compact_result = try_to_compact_pages(gfp_mask, compact_order,
+					       alloc_flags, ac,
 								prio, &page);
 
 	memalloc_noreclaim_restore(noreclaim_flag);
@@ -4067,7 +4139,7 @@ __alloc_pages_direct_compact(gfp_t gfp_mask, unsigned int order,
 		struct zone *zone = page_zone(page);
 
 		zone->compact_blockskip_flush = false;
-		compaction_defer_reset(zone, order, true);
+		compaction_defer_reset(zone, compact_order, true);
 		count_vm_event(COMPACTSUCCESS);
 		return page;
 	}
@@ -4324,8 +4396,13 @@ __alloc_pages_direct_reclaim(gfp_t gfp_mask, unsigned int order,
 {
 	struct page *page = NULL;
 	bool drained = false;
+	int reclaim_order = order;
 
-	*did_some_progress = __perform_reclaim(gfp_mask, order, ac);
+	/* Match the slowpath compaction promotion in __alloc_pages_direct_compact */
+	if ((alloc_flags & ALLOC_NOFRAGMENT) && ac->migratetype != MIGRATE_MOVABLE)
+		reclaim_order = max_t(unsigned int, order, pageblock_order);
+
+	*did_some_progress = __perform_reclaim(gfp_mask, reclaim_order, ac);
 	if (unlikely(!(*did_some_progress)))
 		return NULL;
 
@@ -4354,11 +4431,18 @@ static void wake_all_kswapds(unsigned int order, gfp_t gfp_mask,
 	struct zone *zone;
 	pg_data_t *last_pgdat = NULL;
 	enum zone_type high_zoneidx = ac->high_zoneidx;
+	unsigned int reclaim_order;
+
+	if (defrag_mode)
+		reclaim_order = max_t(unsigned int, order, pageblock_order);
+	else
+		reclaim_order = order;
 
 	for_each_zone_zonelist_nodemask(zone, z, ac->zonelist, high_zoneidx,
 					ac->nodemask) {
 		if (last_pgdat != zone->zone_pgdat)
-			wakeup_kswapd(zone, gfp_mask, order, high_zoneidx);
+			wakeup_kswapd(zone, gfp_mask, reclaim_order,
+				      high_zoneidx);
 		last_pgdat = zone->zone_pgdat;
 	}
 }
@@ -4402,6 +4486,9 @@ gfp_to_alloc_flags(gfp_t gfp_mask)
 				(gfp_mask & __GFP_CMA))
 		alloc_flags |= ALLOC_CMA;
 #endif
+	if (defrag_mode)
+		alloc_flags |= ALLOC_NOFRAGMENT;
+
 	return alloc_flags;
 }
 
@@ -4736,8 +4823,19 @@ retry:
 		goto got_pg;
 
 	/* Caller is not willing to reclaim, we can't balance anything */
-	if (!can_direct_reclaim)
+	if (!can_direct_reclaim) {
+		/*
+		 * Reclaim/compaction cannot run, so defrag_mode's strategy
+		 * of enforcing ALLOC_NOFRAGMENT cannot be fulfilled. Allow
+		 * fallbacks rather than failing the allocation outright.
+		 */
+		if (defrag_mode && (alloc_flags & ALLOC_NOFRAGMENT) &&
+		    (gfp_mask & __GFP_KSWAPD_RECLAIM)) {
+			alloc_flags &= ~ALLOC_NOFRAGMENT;
+			goto retry;
+		}
 		goto nopage;
+	}
 
 	/* Avoid recursion of direct reclaim */
 	if (current->flags & PF_MEMALLOC)
@@ -4785,6 +4883,11 @@ retry:
 				&compaction_retries))
 		goto retry;
 
+	/* Reclaim/compaction failed to prevent the fallback */
+	if (defrag_mode && (alloc_flags & ALLOC_NOFRAGMENT)) {
+		alloc_flags &= ~ALLOC_NOFRAGMENT;
+		goto retry;
+	}
 
 	/*
 	 * Deal with possible cpuset update races or zonelist updates to avoid
@@ -8749,6 +8852,10 @@ __offline_isolated_pages(unsigned long start_pfn, unsigned long end_pfn)
 		list_del(&page->lru);
 		rmv_page_order(page);
 		zone->free_area[order].nr_free--;
+		if (order >= pageblock_order &&
+		    !is_migrate_isolate(get_pageblock_migratetype(page)))
+			__mod_zone_page_state(zone, NR_FREE_PAGES_BLOCKS,
+						-(1 << order));
 		for (i = 0; i < (1 << order); i++)
 			SetPageReserved((page+i));
 		pfn += (1 << order);
