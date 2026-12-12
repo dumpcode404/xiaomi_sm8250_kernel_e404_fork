@@ -705,9 +705,6 @@ struct smb_charger {
 	struct delayed_work	after_ffc_chg_en_work;
 	struct delayed_work	dc_plug_out_delay_work;
 	struct delayed_work	wireless_full_delay_work;
-	struct delayed_work	auto_bypass_work;
-	bool			auto_bypass_active;
-	unsigned long		auto_bypass_since;
 	struct delayed_work	report_soc_decimal_work;
 	struct delayed_work	step_charge_notify_work;
 	struct delayed_work	cc_un_compliant_charge_work;
