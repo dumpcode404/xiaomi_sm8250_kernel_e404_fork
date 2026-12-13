@@ -423,6 +423,17 @@ static __always_inline int PageAnon(struct page *page)
 	return ((unsigned long)page->mapping & PAGE_MAPPING_ANON) != 0;
 }
 
+/*
+ * Lazyfree: anonymous page that is not swap-backed (its content lives
+ * only in RAM until writeback). Upstream spells this on struct folio
+ * (folio_test_lazyfree); this tree's page-based equivalent reads the
+ * same two bits through PageAnon/PageSwapBacked.
+ */
+static __always_inline int PageLazyfree(struct page *page)
+{
+	return PageAnon(page) && !PageSwapBacked(page);
+}
+
 static __always_inline int __PageMovable(struct page *page)
 {
 	return ((unsigned long)page->mapping & PAGE_MAPPING_FLAGS) ==

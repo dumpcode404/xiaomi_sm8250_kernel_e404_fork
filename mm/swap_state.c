@@ -331,11 +331,16 @@ static inline void free_swap_cache(struct page *page)
  * Perform a free_page(), also freeing any swap cache associated with
  * this page if it is the last user of the page.
  */
+void free_folio_and_swap_cache(struct folio *folio)
+{
+	free_swap_cache(&folio->page);
+	if (!is_huge_zero_page(&folio->page))
+		folio_put(folio);
+}
+
 void free_page_and_swap_cache(struct page *page)
 {
-	free_swap_cache(page);
-	if (!is_huge_zero_page(page))
-		put_page(page);
+	free_folio_and_swap_cache(page_folio(page));
 }
 
 /*
@@ -363,6 +368,11 @@ static inline bool swap_use_vma_readahead(void)
  * unlocked and with its refcount incremented - we rely on the kernel
  * lock getting page table operations atomic even if we drop the page
  * lock before returning.
+ *
+ * The lookup only takes a reference; the folio can be removed from
+ * the swap cache at any time. Callers must lock and revalidate with
+ * folio_matches_swap_entry() before use (upstream ae38eb210590;
+ * recheck-after-get per 60f34fedf3a4).
  */
 struct page *lookup_swap_cache(swp_entry_t entry, struct vm_area_struct *vma,
 			       unsigned long addr)
@@ -428,8 +438,27 @@ struct page *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 		 * that would confuse statistics.
 		 */
 		found_folio = filemap_get_folio(swapper_space, swp_offset(entry));
-		if (found_folio)
+		if (found_folio) {
+			/*
+			 * Recheck the slot after taking the reference:
+			 * the folio may have left the swap cache (and
+			 * been freed/reused) between lookup and get.
+			 * Retry if the slot no longer holds this folio
+			 * (60f34fedf3a4, XArray form).
+			 */
+			struct folio *recheck;
+
+			rcu_read_lock();
+			recheck = xa_load(&swapper_space->i_pages,
+					  swp_offset(entry));
+			rcu_read_unlock();
+			if (recheck != found_folio) {
+				folio_put(found_folio);
+				found_folio = NULL;
+				continue;
+			}
 			break;
+		}
 
 		/*
 		 * Just skip read ahead for unused swap slot.

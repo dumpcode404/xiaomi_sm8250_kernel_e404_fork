@@ -26,6 +26,7 @@
 #include <linux/blkdev.h>
 #include <linux/mpage.h>
 #include <linux/rmap.h>
+#include <linux/folio_compat.h>
 #include <linux/percpu.h>
 #include <linux/smp.h>
 #include <linux/sysctl.h>
@@ -2591,6 +2592,23 @@ int set_page_dirty_lock(struct page *page)
 	return ret;
 }
 EXPORT_SYMBOL(set_page_dirty_lock);
+
+/*
+ * Folio spelling of set_page_dirty_lock(): lock the folio, mark it
+ * dirty, unlock (upstream folio_mark_dirty_lock()). The 4.19 form
+ * rides on set_page_dirty() through folio_mark_dirty() in
+ * folio_compat.h; returning int keeps the page form's ret ABI.
+ */
+bool folio_mark_dirty_lock(struct folio *folio)
+{
+	bool ret;
+
+	lock_page(&folio->page);
+	ret = folio_mark_dirty(folio);
+	unlock_page(&folio->page);
+	return ret;
+}
+EXPORT_SYMBOL(folio_mark_dirty_lock);
 
 /*
  * This cancels just the dirty bit on the kernel page itself, it does NOT

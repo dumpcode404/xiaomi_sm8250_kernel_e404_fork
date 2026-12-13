@@ -202,4 +202,36 @@ static inline void folio_memcg_uncharge(struct folio *folio)
 	mem_cgroup_uncharge(&folio->page);
 }
 
+/*
+ * Writeback: folio spelling of set_page_dirty(). Upstream's
+ * folio_mark_dirty_lock() locks the folio and delegates to
+ * folio_mark_dirty(); here both ride on the page-based
+ * set_page_dirty() (no mm/folio-compat.c split in 4.19).
+ */
+static inline int folio_mark_dirty(struct folio *folio)
+{
+	return set_page_dirty(&folio->page);
+}
+
+/*
+ * folio_matches_swap_entry - Check if a folio matches a given swap entry.
+ * @folio: The folio (as its head page, order-0 in this tree).
+ * @entry: The swap entry to check against.
+ *
+ * Context: The caller should have the folio locked to ensure it is
+ * stable and nothing will move it in or out of the swap cache.
+ * Upstream operates on struct folio (+ swap table); this tree stores
+ * the entry in page->private, so the check reads PageSwapCache and
+ * the private slot directly.
+ * Return: true or false.
+ */
+static __always_inline bool folio_matches_swap_entry(
+		const struct folio *folio, swp_entry_t entry)
+{
+	VM_WARN_ON_ONCE(!PageLocked((struct page *)&folio->page));
+	if (!PageSwapCache((struct page *)&folio->page))
+		return false;
+	return page_private((struct page *)&folio->page) == entry.val;
+}
+
 #endif /* _LINUX_FOLIO_COMPAT_H */

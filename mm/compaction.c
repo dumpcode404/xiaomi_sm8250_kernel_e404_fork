@@ -2700,11 +2700,12 @@ int sysctl_compact_memory;
  * aggressively the kernel should compact memory in the
  * background. It takes values in the range [0, 100].
  */
-/* E404: proactive compaction default off (upstream default is 20) for
- * the lightweight mm setup; no periodic kcompactd wakeups unless
- * enabled at runtime via /proc/sys/vm/compaction_proactiveness.
+/* E404: proactive compaction default 5 (upstream default is 20) for
+ * the lightweight mm setup: gentle background defragmentation to
+ * curb stutter under load without the periodic wakeup cost of 20.
+ * Still tunable via /proc/sys/vm/compaction_proactiveness.
  */
-int __read_mostly sysctl_compaction_proactiveness = 0;
+int __read_mostly sysctl_compaction_proactiveness = 5;
 
 int compaction_proactiveness_sysctl_handler(struct ctl_table *table, int write,
 		void *buffer, size_t *length, loff_t *ppos)
