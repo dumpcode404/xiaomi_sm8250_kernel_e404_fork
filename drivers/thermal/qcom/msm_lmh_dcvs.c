@@ -132,7 +132,7 @@ static void limits_dcvs_get_freq_limits(struct limits_dcvs_hw *hw)
 
 		if (hw->cluster_fmax < hw->max_freq[idx])
 			hw->cluster_fmax = hw->max_freq[idx];
-		
+
 		hw->min_freq[idx] = freq_floor / 1000;
 
 		idx++;
@@ -202,7 +202,7 @@ static unsigned long limits_mitigation_notify(struct limits_dcvs_hw *hw)
 		capacity = max_capacity;
 
 	arch_update_hw_pressure(&hw->core_map, lmh_max_limit);
-	
+
 	pr_debug("CPU:%d capacity:%lu max_capacity:%lu lmh_limit:%lu cluster_fmax:%lu\n",
 			cpumask_first(&hw->core_map), capacity, max_capacity,
 			lmh_max_limit, hw->cluster_fmax);
