@@ -1182,7 +1182,7 @@ static void page_check_dirty_writeback(struct folio *folio,
 	 * from reclaim context. Do not stall reclaim based on them
 	 */
 	if (!page_is_file_cache(&folio->page) ||
-	    (PageAnon(&folio->page) && !PageSwapBacked(&folio->page))) {
+	    PageLazyfree(&folio->page)) {
 		*dirty = false;
 		*writeback = false;
 		return;
@@ -1550,7 +1550,7 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 			}
 		}
 
-		if (PageAnon(page) && !PageSwapBacked(page)) {
+		if (PageLazyfree(page)) {
 			/* follow __remove_mapping for reference */
 			if (!page_ref_freeze(page, 1))
 				goto keep_locked;
