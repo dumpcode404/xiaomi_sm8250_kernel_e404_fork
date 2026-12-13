@@ -1069,8 +1069,8 @@ struct rq {
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
 	struct sched_avg	avg_irq;
 #endif
-#ifdef CONFIG_SCHED_THERMAL_PRESSURE
-	struct sched_avg	avg_thermal;
+#ifdef CONFIG_SCHED_HW_PRESSURE
+	struct sched_avg	avg_hw;
 #endif
 	u64			idle_stamp;
 	u64			avg_idle;
@@ -1306,24 +1306,6 @@ static inline u64 rq_clock_task(struct rq *rq)
 	assert_clock_updated(rq);
 
 	return rq->clock_task;
-}
-
-/**
- * By default the decay is the default pelt decay period.
- * The decay shift can change the decay period in
- * multiples of 32.
- *  Decay shift		Decay period(ms)
- *	0			32
- *	1			64
- *	2			128
- *	3			256
- *	4			512
- */
-extern int sched_thermal_decay_shift;
-
-static inline u64 rq_clock_thermal(struct rq *rq)
-{
-	return rq_clock_task(rq) >> sched_thermal_decay_shift;
 }
 
 static inline void rq_clock_skip_update(struct rq *rq)
@@ -1627,6 +1609,7 @@ struct sched_group {
 	atomic_t		ref;
 
 	unsigned int		group_weight;
+	unsigned int		cores;
 	struct sched_group_capacity *sgc;
 	int			asym_prefer_cpu;	/* CPU of highest priority in group */
 
@@ -3133,3 +3116,40 @@ extern void sched_get_nr_running_avg(struct sched_avg_stats *stats);
 
 extern u64 avg_vruntime(struct cfs_rq *cfs_rq);
 extern bool dequeue_task(struct rq *rq, struct task_struct *p, int flags);
+
+#ifdef CONFIG_SMP
+static inline bool valid_sync_waker(struct rq *rq)
+{
+	/*
+	 * WF_SYNC survives CPU selection. A remote current or an
+	 * interrupted task is not the waker about to sleep. (No proxy-exec
+	 * donor check: this tree has no CONFIG_SCHED_PROXY_EXEC.)
+	 */
+	return rq == this_rq() && in_task() && !(current->flags & PF_EXITING);
+}
+
+static inline bool should_honor_rt_sync(struct rq *rq, struct task_struct *p,
+					bool sync)
+{
+	/*
+	 * If the waker is CFS, then an RT sync wakeup would preempt the waker
+	 * and force it to run for a likely small time after the RT wakee is
+	 * done. So, only honor RT sync wakeups from RT wakers.
+	 */
+	return sync && valid_sync_waker(rq) && !dl_task(current) &&
+	       task_has_rt_policy(current) &&
+	       p->prio <= rq->rt.highest_prio.next &&
+	       rq->rt.rt_nr_running <= 2;
+}
+#else
+static inline bool valid_sync_waker(struct rq *rq)
+{
+	return false;
+}
+
+static inline bool should_honor_rt_sync(struct rq *rq, struct task_struct *p,
+					bool sync)
+{
+	return 0;
+}
+#endif

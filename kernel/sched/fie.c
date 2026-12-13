@@ -471,7 +471,7 @@ static void update_thermal_pressure(struct throt_data *t,
 		if (t->cap[i] < capped_freq)
 			capped_freq = t->cap[i];
 	}
-	arch_update_thermal_pressure(&t->cpus, capped_freq);
+	arch_update_hw_pressure(&t->cpus, capped_freq);
 }
 
 void fie_cpufreq_pressure(int cpu, unsigned int cap)
@@ -496,7 +496,7 @@ void fie_cooling_pressure(const struct cpumask *cpus, unsigned int cap)
 
 	/* Without a FIE domain nothing else aggregates, so apply it directly */
 	if (!t) {
-		arch_update_thermal_pressure(cpus, cap);
+		arch_update_hw_pressure(cpus, cap);
 		return;
 	}
 

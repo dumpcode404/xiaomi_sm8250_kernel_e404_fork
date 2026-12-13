@@ -1255,15 +1255,6 @@ static bool bulkfree_pcp_prepare(struct page *page)
 }
 #endif /* CONFIG_DEBUG_VM */
 
-static inline void prefetch_buddy(struct page *page)
-{
-	unsigned long pfn = page_to_pfn(page);
-	unsigned long buddy_pfn = __find_buddy_pfn(pfn, 0);
-	struct page *buddy = page + (buddy_pfn - pfn);
-
-	prefetch(buddy);
-}
-
 /*
  * Frees a number of pages from the PCP lists
  * Assumes all pages on list are in same zone, and of same order.
@@ -1276,84 +1267,59 @@ static inline void prefetch_buddy(struct page *page)
  * pinned" detection logic.
  */
 static void free_pcppages_bulk(struct zone *zone, int count,
-					struct per_cpu_pages *pcp)
+					struct per_cpu_pages *pcp,
+					int migratetype)
 {
-	int migratetype = 0;
-	int batch_free = 0;
-	int prefetch_nr = 0;
 	bool isolated_pageblocks;
-	struct page *page, *tmp;
-	LIST_HEAD(head);
+	struct page *page;
 
 	/*
 	 * Ensure proper count is passed which otherwise would stuck in the
 	 * below while (list_empty(list)) loop.
 	 */
 	count = min(pcp->count, count);
-	while (count) {
-		struct list_head *list;
 
-		/*
-		 * Remove pages from lists in a round-robin fashion. A
-		 * batch_free count is maintained that is incremented when an
-		 * empty list is encountered.  This is so more pages are freed
-		 * off fuller lists instead of spinning excessively around empty
-		 * lists
-		 */
-		do {
-			batch_free++;
-			if (++migratetype == MIGRATE_PCPTYPES)
-				migratetype = 0;
-			list = &pcp->lists[migratetype];
-		} while (list_empty(list));
-
-		/* This is the only non-empty list. Free them all. */
-		if (batch_free == MIGRATE_PCPTYPES)
-			batch_free = count;
-
-		do {
-			page = list_last_entry(list, struct page, lru);
-			/* must delete to avoid corrupting pcp list */
-			list_del(&page->lru);
-			pcp->count--;
-
-			if (bulkfree_pcp_prepare(page))
-				continue;
-
-			list_add_tail(&page->lru, &head);
-
-			/*
-			 * We are going to put the page back to the global
-			 * pool, prefetch its buddy to speed up later access
-			 * under zone->lock. It is believed the overhead of
-			 * an additional test and calculating buddy_pfn here
-			 * can be offset by reduced memory latency later. To
-			 * avoid excessive prefetching due to large count, only
-			 * prefetch buddy for the first pcp->batch nr of pages.
-			 */
-			if (prefetch_nr++ < pcp->batch)
-				prefetch_buddy(page);
-		} while (--count && --batch_free && !list_empty(list));
-	}
+	/* Ensure requested migratetype is drained first. */
+	migratetype--;
 
 	spin_lock(&zone->lock);
 	isolated_pageblocks = has_isolate_pageblock(zone);
 
-	/*
-	 * Use safe version since after __free_one_page(),
-	 * page->lru.next will not point to original list.
-	 */
-	list_for_each_entry_safe(page, tmp, &head, lru) {
-		int mt = get_pcppage_migratetype(page);
-		/* MIGRATE_ISOLATE page should not go to pcplists */
-		VM_BUG_ON_PAGE(is_migrate_isolate(mt), page);
-		/* Pageblock could have been isolated meanwhile */
-		if (unlikely(isolated_pageblocks))
-			mt = get_pageblock_migratetype(page);
+	while (count > 0) {
+		struct list_head *list;
 
-		__free_one_page(page, page_to_pfn(page), zone, 0, mt);
-		trace_mm_page_pcpu_drain(page, 0, mt);
+		/* Remove pages from lists in a round-robin fashion. */
+		do {
+			if (++migratetype >= MIGRATE_PCPTYPES)
+				migratetype = 0;
+			list = &pcp->lists[migratetype];
+		} while (list_empty(list));
+
+		do {
+			int mt;
+
+			page = list_last_entry(list, struct page, lru);
+			mt = get_pcppage_migratetype(page);
+
+			/* must delete to avoid corrupting pcp list */
+			list_del(&page->lru);
+			pcp->count--;
+			count--;
+
+			if (bulkfree_pcp_prepare(page))
+				continue;
+
+			/* MIGRATE_ISOLATE page should not go to pcplists */
+			VM_BUG_ON_PAGE(is_migrate_isolate(mt), page);
+			/* Pageblock could have been isolated meanwhile */
+			if (unlikely(isolated_pageblocks))
+				mt = get_pageblock_migratetype(page);
+
+			__free_one_page(page, page_to_pfn(page), zone, 0, mt);
+			trace_mm_page_pcpu_drain(page, 0, mt);
+		} while (count > 0 && !list_empty(list));
 	}
+
 	spin_unlock(&zone->lock);
 }
 
@@ -2866,6 +2832,42 @@ static int rmqueue_bulk(struct zone *zone, unsigned int order,
 	return alloced;
 }
 
+static int nr_pcp_alloc(struct per_cpu_pages *pcp, struct zone *zone)
+{
+	int high, base_batch, batch, max_nr_alloc;
+	int high_max, high_min;
+
+	base_batch = READ_ONCE(pcp->batch);
+	high_min = READ_ONCE(pcp->high_min);
+	high_max = READ_ONCE(pcp->high_max);
+	high = pcp->high = clamp(pcp->high, high_min, high_max);
+
+	/* Check for PCP disabled or boot pageset */
+	if (unlikely(high < base_batch))
+		return 1;
+
+	/*
+	 * Double the number of pages allocated each time there is subsequent
+	 * allocation of order-0 pages without any freeing.
+	 */
+	batch = base_batch << pcp->alloc_factor;
+
+	/*
+	 * If we had larger pcp->high, we could avoid to allocate from
+	 * zone.
+	 */
+	if (high_min != high_max && !test_bit(ZONE_BELOW_HIGH, &zone->flags))
+		high = pcp->high = min(high + batch, high_max);
+
+	max_nr_alloc = max(high - pcp->count - base_batch, base_batch);
+	if (batch <= max_nr_alloc &&
+	    pcp->alloc_factor < CONFIG_PCP_BATCH_SCALE_MAX)
+		pcp->alloc_factor++;
+	batch = min(batch, max_nr_alloc);
+
+	return batch;
+}
+
 /*
  * Return the pcp list that corresponds to the migrate type if that list isn't
  * empty.
@@ -2878,14 +2880,74 @@ static struct list_head *get_populated_pcp_list(struct zone *zone,
 	struct list_head *list = &pcp->lists[migratetype];
 
 	if (list_empty(list)) {
-		pcp->count += rmqueue_bulk(zone, order,
-				pcp->batch, list,
+		u8 alloc_factor = pcp->alloc_factor;
+		int alloced;
+
+		alloced = rmqueue_bulk(zone, order,
+				nr_pcp_alloc(pcp, zone), list,
 				migratetype, alloc_flags);
+		/*
+		 * An empty CMA refill falls back to the requested list, which
+		 * scales the batch again, so only count that one refill.
+		 */
+		if (!alloced && is_migrate_cma(migratetype))
+			pcp->alloc_factor = alloc_factor;
+
+		pcp->count += alloced << order;
 
 		if (list_empty(list))
 			list = NULL;
 	}
 	return list;
+}
+
+/*
+ * Called from the vmstat counter updater to decay the PCP high.
+ * Return whether there are addition works to do.
+ */
+bool decay_pcp_high(struct zone *zone, struct per_cpu_pages *pcp)
+{
+	int high_min, to_drain, batch;
+	bool todo = false;
+
+	high_min = READ_ONCE(pcp->high_min);
+	batch = READ_ONCE(pcp->batch);
+	/*
+	 * Decrease pcp->high periodically to try to free possible
+	 * idle PCP pages.  And, avoid to free too many pages to
+	 * control latency.  This caps pcp->high decrement too.
+	 */
+	if (pcp->high > high_min) {
+		WRITE_ONCE(pcp->high,
+			   max3(pcp->count - (batch << CONFIG_PCP_BATCH_SCALE_MAX),
+				pcp->high - (pcp->high >> 3), high_min));
+		if (pcp->high > high_min)
+			todo = true;
+	}
+
+	/*
+	 * Recompute to_drain on every iteration with IRQs disabled:
+	 * this runs in process context, so an IRQ or a preempting task
+	 * on this CPU may have consumed PCP pages since the last batch.
+	 */
+	for (;;) {
+		unsigned long flags;
+		int to_drain_batched;
+
+		local_irq_save(flags);
+		to_drain = pcp->count - READ_ONCE(pcp->high);
+		if (to_drain <= 0) {
+			local_irq_restore(flags);
+			break;
+		}
+
+		to_drain_batched = min(to_drain, batch);
+		free_pcppages_bulk(zone, to_drain_batched, pcp, 0);
+		local_irq_restore(flags);
+		todo = true;
+	}
+
+	return todo;
 }
 
 #ifdef CONFIG_NUMA
@@ -2906,7 +2968,7 @@ void drain_zone_pages(struct zone *zone, struct per_cpu_pages *pcp)
 	batch = READ_ONCE(pcp->batch);
 	to_drain = min(pcp->count, batch);
 	if (to_drain > 0)
-		free_pcppages_bulk(zone, to_drain, pcp);
+		free_pcppages_bulk(zone, to_drain, pcp, 0);
 	local_irq_restore(flags);
 }
 #endif
@@ -2920,17 +2982,31 @@ void drain_zone_pages(struct zone *zone, struct per_cpu_pages *pcp)
  */
 static void drain_pages_zone(unsigned int cpu, struct zone *zone)
 {
-	unsigned long flags;
-	struct per_cpu_pageset *pset;
 	struct per_cpu_pages *pcp;
+	int count;
 
-	local_irq_save(flags);
-	pset = per_cpu_ptr(zone->pageset, cpu);
+	pcp = &per_cpu_ptr(zone->pageset, cpu)->pcp;
 
-	pcp = &pset->pcp;
-	if (pcp->count)
-		free_pcppages_bulk(zone, pcp->count, pcp);
-	local_irq_restore(flags);
+	do {
+		unsigned long flags;
+		int to_drain;
+
+		/*
+		 * Re-read count under irq save on every iteration: the
+		 * count sampled outside the lock can be stale by the time
+		 * we act on it, and the target CPU is either the current
+		 * (pinned) CPU or offline.
+		 */
+		local_irq_save(flags);
+		count = pcp->count;
+		if (count) {
+			to_drain = min(count, READ_ONCE(pcp->batch) <<
+					CONFIG_PCP_BATCH_SCALE_MAX);
+			free_pcppages_bulk(zone, to_drain, pcp, 0);
+			count -= to_drain;
+		}
+		local_irq_restore(flags);
+	} while (count);
 }
 
 /*
@@ -3123,10 +3199,62 @@ static bool free_unref_page_prepare(struct page *page, unsigned long pfn)
 	return true;
 }
 
+static int nr_pcp_free(struct per_cpu_pages *pcp, int batch, int high)
+{
+	int min_nr_free, max_nr_free;
+
+	/* Check for PCP disabled or boot pageset */
+	if (unlikely(high < batch))
+		return 1;
+
+	/* Leave at least pcp->batch pages on the list */
+	min_nr_free = batch;
+	max_nr_free = high - batch;
+
+	/*
+	 * Increase the batch number to the number of the consecutive
+	 * freed pages to reduce zone lock contention.
+	 */
+	batch = clamp_t(int, pcp->free_count, min_nr_free, max_nr_free);
+
+	return batch;
+}
+
+static int nr_pcp_high(struct per_cpu_pages *pcp, struct zone *zone, int batch)
+{
+	int high, high_min, high_max;
+
+	high_min = READ_ONCE(pcp->high_min);
+	high_max = READ_ONCE(pcp->high_max);
+	high = pcp->high = clamp(pcp->high, high_min, high_max);
+
+	if (unlikely(!high))
+		return 0;
+
+	if (high_min == high_max)
+		return high;
+
+	if (test_bit(ZONE_BELOW_HIGH, &zone->flags)) {
+		int free_count = max_t(int, pcp->free_count, batch);
+
+		pcp->high = max(high - free_count, high_min);
+		high = max(pcp->count, high_min);
+	} else if (pcp->count >= high) {
+		int need_high = pcp->free_count + batch;
+
+		/* pcp->high should be large enough to hold batch freed pages */
+		if (pcp->high < need_high)
+			pcp->high = clamp(need_high, high_min, high_max);
+	}
+
+	return high;
+}
+
 static void free_unref_page_commit(struct page *page, unsigned long pfn)
 {
 	struct zone *zone = page_zone(page);
 	struct per_cpu_pages *pcp;
+	int high, batch;
 	int migratetype;
 
 	migratetype = get_pcppage_migratetype(page);
@@ -3149,11 +3277,27 @@ static void free_unref_page_commit(struct page *page, unsigned long pfn)
 	}
 
 	pcp = &this_cpu_ptr(zone->pageset)->pcp;
+
+	/*
+	 * On freeing, reduce the number of pages that are batch allocated.
+	 * See nr_pcp_alloc() where alloc_factor is increased for subsequent
+	 * allocations.
+	 */
+	pcp->alloc_factor >>= 1;
 	list_add(&page->lru, &pcp->lists[migratetype]);
 	pcp->count++;
-	if (pcp->count >= pcp->high) {
-		unsigned long batch = READ_ONCE(pcp->batch);
-		free_pcppages_bulk(zone, batch, pcp);
+
+	batch = READ_ONCE(pcp->batch);
+	if (pcp->free_count < (batch << CONFIG_PCP_BATCH_SCALE_MAX))
+		pcp->free_count++;
+	high = nr_pcp_high(pcp, zone, batch);
+	if (pcp->count >= high) {
+		free_pcppages_bulk(zone, nr_pcp_free(pcp, batch, high), pcp,
+				   migratetype);
+		if (test_bit(ZONE_BELOW_HIGH, &zone->flags) &&
+		    zone_watermark_ok(zone, 0, high_wmark_pages(zone),
+				      ZONE_MOVABLE, 0))
+			clear_bit(ZONE_BELOW_HIGH, &zone->flags);
 	}
 }
 
@@ -3361,6 +3505,13 @@ static struct page *rmqueue_pcplist(struct zone *preferred_zone,
 
 	local_irq_save(flags);
 	pcp = &this_cpu_ptr(zone->pageset)->pcp;
+
+	/*
+	 * On allocation, reduce the number of pages that are batch freed.
+	 * See nr_pcp_free() where free_count is increased for subsequent
+	 * frees.
+	 */
+	pcp->free_count >>= 1;
 	page = __rmqueue_pcplist(zone,  migratetype, alloc_flags, pcp,
 				 gfp_flags);
 	if (page) {
@@ -3812,6 +3963,24 @@ retry:
 			}
 		}
 
+		/*
+		 * Detect whether the number of free pages is below high
+		 * watermark.  If so, we will decrease pcp->high and free
+		 * PCP pages in free path to reduce the possibility of
+		 * premature page reclaiming.  Detection is done here to
+		 * avoid to do that in hotter free path.
+		 */
+		if (test_bit(ZONE_BELOW_HIGH, &zone->flags))
+			goto check_alloc_wmark;
+
+		mark = high_wmark_pages(zone);
+		if (zone_watermark_fast(zone, order, mark,
+					ac_classzone_idx(ac), alloc_flags))
+			goto try_this_zone;
+		else
+			set_bit(ZONE_BELOW_HIGH, &zone->flags);
+
+check_alloc_wmark:
 		mark = wmark_pages(zone, alloc_flags & ALLOC_WMARK_MASK);
 		/*
 		 * Allow high, atomic, harder order-0 allocation requests
@@ -6305,37 +6474,100 @@ static int zone_batchsize(struct zone *zone)
 #endif
 }
 
+static int zone_highsize(struct zone *zone, int batch, int high_fraction)
+{
+#ifdef CONFIG_MMU
+	int high;
+	int nr_split_cpus;
+	unsigned long total_pages;
+
+	if (!high_fraction) {
+		/*
+		 * By default, the high value of the pcp is based on the zone
+		 * low watermark so that if they are full then background
+		 * reclaim will not be started prematurely.
+		 */
+		total_pages = low_wmark_pages(zone);
+	} else {
+		/*
+		 * If percpu_pagelist_high_fraction is configured, the high
+		 * value is based on a fraction of the managed pages in the
+		 * zone.
+		 */
+		total_pages = zone->managed_pages / high_fraction;
+	}
+
+	/*
+	 * Split the high value across all CPUs local to the zone.  For
+	 * memory nodes that have no CPUs, split pcp->high across all online
+	 * CPUs to mitigate the risk that reclaim is triggered prematurely
+	 * due to pages stored on pcp lists.
+	 */
+	nr_split_cpus = cpumask_weight(cpumask_of_node(zone_to_nid(zone)));
+	if (!nr_split_cpus)
+		nr_split_cpus = num_online_cpus();
+	if (!nr_split_cpus)
+		nr_split_cpus = 1;
+	high = total_pages / nr_split_cpus;
+
+	/*
+	 * Ensure high is at least batch*4. The multiple is based on the
+	 * historical relationship between high and batch.
+	 *
+	 * Also cap high at batch*128: PCP lists in this tree only store
+	 * order-0 pages, so an uncapped fraction-based high (e.g. ~30k
+	 * pages per CPU on an 8 GB / 8-CPU zone) would let auto-tuning
+	 * hoard close to a gigabyte in per-CPU lists and starve buddy
+	 * coalescing for high-order allocations. batch*128 is still at
+	 * least 2x the largest scaled batch
+	 * (batch << CONFIG_PCP_BATCH_SCALE_MAX).
+	 */
+	high = clamp(high, batch << 2, batch << 7);
+
+	return high;
+#else
+	return 0;
+#endif
+}
+
 /*
- * pcp->high and pcp->batch values are related and dependent on one another:
- * ->batch must never be higher then ->high.
- * The following function updates them in a safe manner without read side
- * locking.
+ * pcp->high_min, pcp->high_max and pcp->batch values are related and
+ * generally batch is lower than high.  They are also related to
+ * pcp->count such that count is lower than high, and as soon as it
+ * reaches high, the pcplist is flushed.
  *
- * Any new users of pcp->batch and pcp->high should ensure they can cope with
- * those fields changing asynchronously (acording the the above rule).
+ * However, guaranteeing these relations at all times would require e.g.
+ * write barriers here but also careful usage of read barriers at the
+ * read side, and thus be prone to error and bad for performance.  Thus
+ * the update only prevents store tearing.  Any new users of pcp->batch,
+ * pcp->high_min and pcp->high_max should ensure they can cope with
+ * those fields changing asynchronously, and fully trust only the
+ * pcp->count field on the local CPU with interrupts disabled.
  *
  * mutex_is_locked(&pcp_batch_high_lock) required when calling this function
  * outside of boot time (or some other assurance that no concurrent updaters
  * exist).
  */
-static void pageset_update(struct per_cpu_pages *pcp, unsigned long high,
-		unsigned long batch)
+static void pageset_update(struct per_cpu_pages *pcp, unsigned long high_min,
+			   unsigned long high_max, unsigned long batch)
 {
        /* start with a fail safe value for batch */
 	pcp->batch = 1;
 	smp_wmb();
 
-       /* Update high, then batch, in order */
-	pcp->high = high;
+       /* Update high_min, high_max and high, then batch, in order */
+	pcp->high_min = high_min;
+	pcp->high_max = high_max;
+	pcp->high = high_min;
 	smp_wmb();
 
 	pcp->batch = batch;
 }
 
-/* a companion to pageset_set_high() */
+/* a companion to pageset_set_high_and_batch() */
 static void pageset_set_batch(struct per_cpu_pageset *p, unsigned long batch)
 {
-	pageset_update(&p->pcp, 6 * batch, max(1UL, 1 * batch));
+	pageset_update(&p->pcp, 6 * batch, 6 * batch, max(1UL, batch));
 }
 
 static void pageset_init(struct per_cpu_pageset *p)
@@ -6357,29 +6589,35 @@ static void setup_pageset(struct per_cpu_pageset *p, unsigned long batch)
 	pageset_set_batch(p, batch);
 }
 
-/*
- * pageset_set_high() sets the high water mark for hot per_cpu_pagelist
- * to the value high for the pageset p.
- */
-static void pageset_set_high(struct per_cpu_pageset *p,
-				unsigned long high)
-{
-	unsigned long batch = max(1UL, high / 4);
-	if ((high / 4) > (PAGE_SHIFT * 8))
-		batch = PAGE_SHIFT * 8;
-
-	pageset_update(&p->pcp, high, batch);
-}
-
 static void pageset_set_high_and_batch(struct zone *zone,
 				       struct per_cpu_pageset *pcp)
 {
-	if (percpu_pagelist_fraction)
-		pageset_set_high(pcp,
-			(zone->managed_pages /
-				percpu_pagelist_fraction));
-	else
-		pageset_set_batch(pcp, zone_batchsize(zone));
+	int high_min, high_max, batch;
+
+	if (percpu_pagelist_fraction) {
+		unsigned long high;
+
+		high = zone->managed_pages / percpu_pagelist_fraction;
+		batch = max(1UL, high / 4);
+		if ((high / 4) > (PAGE_SHIFT * 8))
+			batch = PAGE_SHIFT * 8;
+
+		/*
+		 * PCP high is tuned manually, disable auto-tuning via
+		 * setting high_min and high_max to the manual value.
+		 */
+		high_min = high_max = (int)high;
+	} else {
+		batch = zone_batchsize(zone);
+		high_min = batch * 6;
+		high_max = zone_highsize(zone, max(1, batch),
+					 MIN_PERCPU_PAGELIST_FRACTION);
+		if (high_max < high_min)
+			high_max = high_min;
+		batch = max(1, batch);
+	}
+
+	pageset_update(&pcp->pcp, high_min, high_max, batch);
 }
 
 static void __meminit zone_pageset_init(struct zone *zone, int cpu)

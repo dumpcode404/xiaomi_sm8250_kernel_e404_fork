@@ -3551,6 +3551,10 @@ static int __lock_acquire(struct lockdep_map *lock, unsigned int subclass,
 	hlock->holdtime_stamp = lockstat_clock();
 #endif
 	hlock->pin_count = pin_count;
+
+	if (check_wait_context(curr, hlock))
+		return 0;
+
 	if (!ip_caller)
 		hlock->acquire_ip_caller = lockdep_walk_stack(ip);
 	else
@@ -4181,7 +4185,7 @@ int lock_is_held_type(const struct lockdep_map *lock, int read)
 	 * Avoid false negative lockdep_assert_held() and
 	 * lockdep_assert_not_held().
 	 */
-	if (unlikely(current->lockdep_recursion))
+	if (unlikely(!debug_locks || current->lockdep_recursion))
 		return LOCK_STATE_UNKNOWN;
 
 	raw_local_irq_save(flags);
