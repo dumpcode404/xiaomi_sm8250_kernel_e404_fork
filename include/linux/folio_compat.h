@@ -202,4 +202,15 @@ static inline void folio_memcg_uncharge(struct folio *folio)
 	mem_cgroup_uncharge(&folio->page);
 }
 
+/*
+ * Writeback: folio spelling of set_page_dirty(). Upstream's
+ * folio_mark_dirty_lock() locks the folio and delegates to
+ * folio_mark_dirty(); here both ride on the page-based
+ * set_page_dirty() (no mm/folio-compat.c split in 4.19).
+ */
+static inline int folio_mark_dirty(struct folio *folio)
+{
+	return set_page_dirty(&folio->page);
+}
+
 #endif /* _LINUX_FOLIO_COMPAT_H */
