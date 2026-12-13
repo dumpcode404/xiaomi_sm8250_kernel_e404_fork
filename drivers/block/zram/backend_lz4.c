@@ -38,6 +38,9 @@ static int lz4_setup_params(struct zcomp_params *params)
 	if (ret != params->dict_sz) {
 		vfree(dict_stream);
 		return -EINVAL;
+	} else {
+		pr_info("Dictionary size of %u bytes has been loaded!\n",
+			ret);
 	}
 	params->drv_data = dict_stream;
 
@@ -100,7 +103,7 @@ static int lz4_decompress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 						    params->dict_sz);
 	}
 
-	if (ret < 0)
+	if (ret != req->dst_len)
 		return -EINVAL;
 	return 0;
 }
