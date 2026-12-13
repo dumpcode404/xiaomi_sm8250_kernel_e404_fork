@@ -440,6 +440,7 @@ extern void __delete_from_swap_cache(struct page *, swp_entry_t entry,
 				     void *shadow);
 extern void delete_from_swap_cache(struct page *);
 extern void free_page_and_swap_cache(struct page *);
+extern void free_folio_and_swap_cache(struct folio *);
 extern void free_pages_and_swap_cache(struct page **, int);
 extern struct page *lookup_swap_cache(swp_entry_t entry,
 				      struct vm_area_struct *vma,
@@ -523,6 +524,8 @@ static inline struct swap_info_struct *swp_swap_info(swp_entry_t entry)
  * so leave put_page and release_pages undeclared... */
 #define free_page_and_swap_cache(page) \
 	put_page(page)
+#define free_folio_and_swap_cache(folio) \
+	folio_put(folio)
 #define free_pages_and_swap_cache(pages, nr) \
 	release_pages((pages), (nr));
 

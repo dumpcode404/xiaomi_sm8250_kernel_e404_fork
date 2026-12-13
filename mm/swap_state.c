@@ -331,11 +331,16 @@ static inline void free_swap_cache(struct page *page)
  * Perform a free_page(), also freeing any swap cache associated with
  * this page if it is the last user of the page.
  */
+void free_folio_and_swap_cache(struct folio *folio)
+{
+	free_swap_cache(&folio->page);
+	if (!is_huge_zero_page(&folio->page))
+		folio_put(folio);
+}
+
 void free_page_and_swap_cache(struct page *page)
 {
-	free_swap_cache(page);
-	if (!is_huge_zero_page(page))
-		put_page(page);
+	free_folio_and_swap_cache(page_folio(page));
 }
 
 /*
