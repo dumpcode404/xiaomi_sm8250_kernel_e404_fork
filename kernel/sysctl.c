@@ -1766,7 +1766,18 @@ static struct ctl_table vm_table[] = {
 		.maxlen		= sizeof(watermark_scale_factor),
 		.mode		= 0644,
 		.proc_handler	= watermark_scale_factor_sysctl_handler,
-		.extra1		= &one,
+		/*
+		 * E404: minimum raised from 1 to 100. A value of 1 makes
+		 * the min->low watermark gap ~0.01% of a zone (~1 MB),
+		 * so allocations fall into direct reclaim almost
+		 * immediately under game load (allocstall/pgscan_direct
+		 * in vmstat). The boot default of 200 measured
+		 * allocstall_normal -89% and pgscan_direct -95% versus
+		 * the userspace-written value of 1, with the reclaim
+		 * work taken over by kswapd. Values below 100 are
+		 * rejected instead of silently disabling the gap.
+		 */
+		.extra1		= &one_hundred,
 		.extra2		= &one_thousand,
 	},
 	{
