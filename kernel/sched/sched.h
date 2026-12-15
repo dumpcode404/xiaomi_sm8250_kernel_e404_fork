@@ -462,6 +462,7 @@ extern void init_cfs_bandwidth(struct cfs_bandwidth *cfs_b);
 extern void __refill_cfs_bandwidth_runtime(struct cfs_bandwidth *cfs_b);
 extern void start_cfs_bandwidth(struct cfs_bandwidth *cfs_b);
 extern void unthrottle_cfs_rq(struct cfs_rq *cfs_rq);
+extern bool cfs_task_throttled(struct task_struct *p);
 
 extern void unregister_rt_sched_group(struct task_group *tg);
 extern void free_rt_sched_group(struct task_group *tg);
@@ -498,6 +499,8 @@ static inline void set_task_rq_fair(struct sched_entity *se,
 #else /* CONFIG_CGROUP_SCHED */
 
 struct cfs_bandwidth { };
+
+static inline bool cfs_task_throttled(struct task_struct *p) { return false; }
 
 #endif	/* CONFIG_CGROUP_SCHED */
 
@@ -1837,6 +1840,7 @@ static inline int task_on_rq_migrating(struct task_struct *p)
 #define WF_MIGRATED 0x20 /* Internal use, task got migrated */
 #define WF_ON_CPU   0x40 /* Wakee is on_cpu */
 #define WF_RQ_SELECTED		0x80 /* ->select_task_rq() was called */
+#define WF_CURRENT_CPU 0x100 /* Wakeup on current CPU (local) */
 
 #ifdef CONFIG_SMP
 static_assert(WF_EXEC == SD_BALANCE_EXEC);
@@ -2809,6 +2813,8 @@ out:
 }
 
 #else /* CONFIG_UCLAMP_TASK */
+static inline void init_uclamp_rq(struct rq *rq) {}
+
 static inline unsigned long uclamp_eff_value(struct task_struct *p,
 					     enum uclamp_id clamp_id)
 {
@@ -2817,8 +2823,6 @@ static inline unsigned long uclamp_eff_value(struct task_struct *p,
 
 	return SCHED_CAPACITY_SCALE;
 }
-
-static inline void init_uclamp_rq(struct rq *rq) {}
 
 static inline
 unsigned long uclamp_rq_util_with(struct rq *rq, unsigned long util,

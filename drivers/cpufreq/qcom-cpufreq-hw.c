@@ -58,6 +58,7 @@ enum {
 static unsigned int lut_row_size = LUT_ROW_SIZE;
 static unsigned int lut_max_entries = LUT_MAX_ENTRIES;
 static bool accumulative_counter;
+static bool hp_registered;
 
 struct skipped_freq {
 	bool skip;
@@ -81,16 +82,21 @@ struct cpufreq_qcom {
 	unsigned long xo_rate;
 	unsigned long cpu_hw_rate;
 	unsigned long dcvsh_freq_limit;
-	unsigned long last_lmh_freq;
+	unsigned int max_freq;
 	struct delayed_work freq_poll_work;
 	struct mutex dcvsh_lock;
 	struct device_attribute freq_limit_attr;
 	struct skipped_freq skip_data;
 	int dcvsh_irq;
 	char dcvsh_irq_name[MAX_FN_SIZE];
-	bool is_irq_requested;
 	bool exited;
-	bool cancel_throttle;
+	struct device *irq_dev;
+	struct thermal_cooling_device *cdev;
+	enum {
+		LMH_OFFLINE,
+		LMH_ARMED,
+		LMH_POLLING,
+	} lmh_state;
 };
 
 struct cpufreq_counter {
@@ -135,7 +141,6 @@ static const u16 cpufreq_qcom_epss_std_offsets[REG_ARRAY_SIZE] = {
 
 static struct cpufreq_counter qcom_cpufreq_counter[NR_CPUS];
 static struct cpufreq_qcom *qcom_freq_domain_map[NR_CPUS];
-static struct thermal_cooling_device *cdev[NR_CPUS];
 
 static unsigned int qcom_cpufreq_hw_get(unsigned int cpu);
 
@@ -144,18 +149,17 @@ static ssize_t dcvsh_freq_limit_show(struct device *dev,
 {
 	struct cpufreq_qcom *c = container_of(attr, struct cpufreq_qcom,
 						freq_limit_attr);
-	return snprintf(buf, PAGE_SIZE, "%lu\n", c->dcvsh_freq_limit);
+	return snprintf(buf, PAGE_SIZE, "%lu\n", READ_ONCE(c->dcvsh_freq_limit));
 }
 
 static void qcom_lmh_dcvs_notify(struct cpufreq_qcom *c)
 {
 	int cpu = cpumask_first(&c->related_cpus);
-	struct cpufreq_policy *policy = cpufreq_cpu_get_raw(cpu);
 	struct device *dev = get_cpu_device(cpu);
 	unsigned long freq_hz, requested_freq, throttled_freq, thermal_pressure;
 	struct dev_pm_opp *opp;
 
-	if (!dev || !policy)
+	if (!dev)
 		return;
 
 	/*
@@ -184,17 +188,13 @@ static void qcom_lmh_dcvs_notify(struct cpufreq_qcom *c)
 	 * polling or the h/w interrupt.
 	 */
 	mutex_lock(&c->dcvsh_lock);
-	if (c->cancel_throttle)
+	if (c->lmh_state != LMH_POLLING)
 		goto out;
 
-	/*
-	 * If the h/w throttled frequency is at or above what cpufreq has
-	 * requested, throttle has cleared. Stop polling and switch back to
-	 * the interrupt mechanism. Pin thermal_pressure to max_freq so that
-	 * arch_update_hw_pressure removes any residual pressure.
-	 */
+	/* Release only the LMh vote when hardware meets the request. */
 	if (throttled_freq >= requested_freq) {
-		thermal_pressure = policy->cpuinfo.max_freq;
+		thermal_pressure = c->max_freq;
+		c->lmh_state = LMH_ARMED;
 		enable_irq(c->dcvsh_irq);
 		trace_dcvsh_throttle(cpu, 0);
 	} else {
@@ -209,15 +209,14 @@ static void qcom_lmh_dcvs_notify(struct cpufreq_qcom *c)
 	 * Only re-send the cpufreq thermal source when the LMh-reported cap
 	 * actually changes.
 	 */
-	if (c->last_lmh_freq != thermal_pressure) {
-		c->last_lmh_freq = thermal_pressure;
+	if (READ_ONCE(c->dcvsh_freq_limit) != thermal_pressure) {
+		WRITE_ONCE(c->dcvsh_freq_limit, thermal_pressure);
 		fie_cpufreq_pressure(cpu,
-				     thermal_pressure >= policy->cpuinfo.max_freq ?
+				     thermal_pressure >= c->max_freq ?
 				     UINT_MAX : thermal_pressure);
 	}
 
 	trace_dcvsh_freq(cpu, requested_freq, throttled_freq, thermal_pressure);
-	c->dcvsh_freq_limit = thermal_pressure;
 
 out:
 	mutex_unlock(&c->dcvsh_lock);
@@ -270,8 +269,12 @@ static irqreturn_t dcvsh_handle_isr(int irq, void *data)
 	if (c->skip_data.skip && dcvsh_core_count_change(c))
 		return IRQ_HANDLED;
 
-	/* Disable interrupt and enable polling */
-	disable_irq_nosync(c->dcvsh_irq);
+	mutex_lock(&c->dcvsh_lock);
+	if (c->lmh_state != LMH_ARMED)
+		goto out;
+
+	c->lmh_state = LMH_POLLING;
+	disable_irq_nosync(irq);
 
 	regval = readl_relaxed(c->reg_bases[REG_INTR_CLR]);
 	regval |= GT_IRQ_STATUS;
@@ -279,6 +282,8 @@ static irqreturn_t dcvsh_handle_isr(int irq, void *data)
 
 	trace_dcvsh_throttle(cpumask_first(&c->related_cpus), 1);
 	mod_delayed_work(system_highpri_wq, &c->freq_poll_work, 0);
+out:
+	mutex_unlock(&c->dcvsh_lock);
 
 	return IRQ_HANDLED;
 }
@@ -345,19 +350,17 @@ qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
 {
 	struct cpufreq_qcom *c;
-	struct cpufreq_policy *policy;
 	unsigned int index;
 
-	policy = cpufreq_cpu_get_raw(cpu);
-	if (!policy)
+	c = qcom_freq_domain_map[cpu];
+	if (!c)
 		return 0;
 
-	c = policy->driver_data;
-
+	/* The domain and LUT remain valid when this CPU is offline. */
 	index = readl_relaxed(c->reg_bases[REG_PERF_STATE]);
 	index = min(index, c->lut_max_entries - 1);
 
-	return policy->freq_table[index].frequency;
+	return c->table[index].frequency;
 }
 
 static unsigned int
@@ -417,16 +420,20 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 		    policy->freq_table[i].frequency > max_freq)
 			max_freq = policy->freq_table[i].frequency;
 	}
+	c->max_freq = max_freq;
 	fie_init_cpu_domain(policy->cpus, max_freq);
+	fie_rate_set(policy->cpu, qcom_cpufreq_hw_get(policy->cpu));
 
 	policy->driver_data = c;
 	policy->dvfs_possible_from_any_cpu = true;
 
 	em_register_perf_domain(policy->cpus, ret, &em_cb);
 
-	if (c->dcvsh_irq > 0 && !c->is_irq_requested) {
+	if (c->dcvsh_irq > 0 && !c->irq_dev) {
 		snprintf(c->dcvsh_irq_name, sizeof(c->dcvsh_irq_name),
 					"dcvsh-irq-%d", policy->cpu);
+		/* 4.19 lacks IRQF_NO_AUTOEN; set internal flag pre-request. */
+		irq_set_status_flags(c->dcvsh_irq, IRQ_NOAUTOEN);
 		ret = devm_request_threaded_irq(cpu_dev, c->dcvsh_irq, NULL,
 			dcvsh_handle_isr, IRQF_TRIGGER_HIGH | IRQF_ONESHOT |
 			IRQF_NO_SUSPEND, c->dcvsh_irq_name, c);
@@ -435,7 +442,7 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 			return ret;
 		}
 
-		c->is_irq_requested = true;
+		c->irq_dev = get_device(cpu_dev);
 		writel_relaxed(0x0, c->reg_bases[REG_INTR_CLR]);
 
 		sysfs_attr_init(&c->freq_limit_attr.attr);
@@ -443,7 +450,8 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 		c->freq_limit_attr.show = dcvsh_freq_limit_show;
 		c->freq_limit_attr.attr.mode = 0444;
 		c->dcvsh_freq_limit = U32_MAX;
-		device_create_file(cpu_dev, &c->freq_limit_attr);
+		if (device_create_file(cpu_dev, &c->freq_limit_attr))
+			c->freq_limit_attr.attr.name = NULL;
 	}
 
 	return 0;
@@ -462,11 +470,17 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 
 	struct cpufreq_qcom *c = qcom_freq_domain_map[cpu];
 
+	if (c->irq_dev)
+		irq_set_affinity_hint(c->dcvsh_irq, &c->related_cpus);
 	mutex_lock(&c->dcvsh_lock);
 	c->exited = true;
+	if (c->irq_dev) {
+		c->lmh_state = LMH_ARMED;
+		enable_irq(c->dcvsh_irq);
+	}
 	mutex_unlock(&c->dcvsh_lock);
 
-	if (cdev[cpu])
+	if (c->cdev)
 		return;
 
 	np = of_cpu_device_node_get(cpu);
@@ -478,11 +492,11 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 	 * thermal DT code takes care of matching them.
 	 */
 	if (of_find_property(np, "#cooling-cells", NULL)) {
-		cdev[cpu] = of_cpufreq_cooling_register(policy);
-		if (IS_ERR(cdev[cpu])) {
+		c->cdev = of_cpufreq_cooling_register(policy);
+		if (IS_ERR(c->cdev)) {
 			pr_err("running cpufreq for CPU%d without cooling dev: %ld\n",
-			       cpu, PTR_ERR(cdev[cpu]));
-			cdev[cpu] = NULL;
+			       cpu, PTR_ERR(c->cdev));
+			c->cdev = NULL;
 		}
 	}
 
@@ -491,50 +505,17 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 
 static int qcom_cpufreq_exit(struct cpufreq_policy *policy)
 {
-	unsigned int cpu = policy->cpu;
+	struct cpufreq_qcom *c = qcom_freq_domain_map[policy->cpu];
 
-	if (!cdev[cpu])
-		return 0;
-
-	cpufreq_cooling_unregister(cdev[cpu]);
-
-	cdev[cpu] = NULL;
-
+	cpufreq_cooling_unregister(c->cdev);
+	c->cdev = NULL;
 	return 0;
 }
 
 static int qcom_cpufreq_hw_cpu_online(struct cpufreq_policy *policy)
 {
-	struct cpufreq_qcom *c = qcom_freq_domain_map[policy->cpu];
-
-	if (!c || c->dcvsh_irq <= 0)
-		return 0;
-
-	/*
-	 * Drain any LMh poll work that may still be queued from before the
-	 * offline path's cancel_delayed_work_sync() returned. With
-	 * cancel_throttle still asserted at this point, the drained work
-	 * item will bail out of qcom_lmh_dcvs_notify() via the cancel gate
-	 * and will not race the enable_irq() below.
-	 */
-	cancel_delayed_work_sync(&c->freq_poll_work);
-
-	mutex_lock(&c->dcvsh_lock);
-	c->cancel_throttle = false;
-	mutex_unlock(&c->dcvsh_lock);
-
-	irq_set_affinity_hint(c->dcvsh_irq, &c->related_cpus);
-
-	/*
-	 * The line will have been masked either by the offline path or by
-	 * an ISR that fired before the cluster shut down. Re-enable
-	 * conditionally to keep the disable/enable refcount balanced.
-	 */
-	if (irqd_irq_disabled(irq_get_irq_data(c->dcvsh_irq)))
-		enable_irq(c->dcvsh_irq);
-
-	c->last_lmh_freq = ULONG_MAX;
-
+	/* The IRQ stays masked until the policy is ready. */
+	fie_rate_set(policy->cpu, qcom_cpufreq_hw_get(policy->cpu));
 	return 0;
 }
 
@@ -542,27 +523,23 @@ static int qcom_cpufreq_hw_cpu_offline(struct cpufreq_policy *policy)
 {
 	struct cpufreq_qcom *c = qcom_freq_domain_map[policy->cpu];
 
-	if (!c || c->dcvsh_irq <= 0)
+	fie_rate_set(policy->cpu, 0);
+	if (!c || !c->irq_dev)
 		return 0;
 
 	mutex_lock(&c->dcvsh_lock);
-	c->cancel_throttle = true;
+	/* Polling already owns the disable balanced by the next ->ready(). */
+	if (c->lmh_state == LMH_ARMED)
+		disable_irq_nosync(c->dcvsh_irq);
+	c->lmh_state = LMH_OFFLINE;
 	mutex_unlock(&c->dcvsh_lock);
 
+	synchronize_irq(c->dcvsh_irq);
 	cancel_delayed_work_sync(&c->freq_poll_work);
 	irq_set_affinity_hint(c->dcvsh_irq, NULL);
 
-	/*
-	 * The ISR may have already masked the line via disable_irq_nosync().
-	 * Only disable here when it is still enabled so the depth refcount
-	 * stays balanced against the (conditional) enable_irq() inside
-	 * qcom_cpufreq_hw_cpu_online().
-	 */
-	if (!irqd_irq_disabled(irq_get_irq_data(c->dcvsh_irq)))
-		disable_irq(c->dcvsh_irq);
-
 	fie_cpufreq_pressure(cpumask_first(&c->related_cpus), UINT_MAX);
-	c->last_lmh_freq = ULONG_MAX;
+	WRITE_ONCE(c->dcvsh_freq_limit, U32_MAX);
 	trace_dcvsh_throttle(cpumask_first(&c->related_cpus), 0);
 
 	return 0;
@@ -589,6 +566,10 @@ static int cpuhp_qcom_online(unsigned int cpu)
 {
 	struct cpufreq_qcom_boost *b = &per_cpu(cpufreq_boost_pcpu, cpu);
 	struct cpufreq_qcom *c = b->c;
+
+	/* A running sibling already has a governor managing this clock. */
+	if (cpumask_intersects(&c->related_cpus, cpu_online_mask))
+		return 0;
 
 	/* Set the max frequency by default before the governor takes over */
 	writel_relaxed(b->max_index, c->reg_bases[REG_PERF_STATE]);
@@ -796,9 +777,33 @@ static int qcom_get_related_cpus(int index, struct cpumask *m)
 
 		if (index == args.args[0])
 			cpumask_set_cpu(cpu, m);
+
+		of_node_put(args.np);
 	}
 
 	return 0;
+}
+
+static void qcom_cpufreq_release_domain(void *arg)
+{
+	struct cpufreq_qcom *c = arg;
+	struct device *dev = get_cpu_device(cpumask_first(&c->related_cpus));
+	int cpu;
+
+	if (c->irq_dev) {
+		devm_free_irq(c->irq_dev, c->dcvsh_irq, c);
+		if (c->freq_limit_attr.attr.name)
+			device_remove_file(c->irq_dev, &c->freq_limit_attr);
+		put_device(c->irq_dev);
+	}
+
+	/* The LUT adds the dynamic OPPs on the first CPU in the domain. */
+	if (dev)
+		dev_pm_opp_remove_all_dynamic(dev);
+	for_each_cpu(cpu, &c->related_cpus) {
+		qcom_freq_domain_map[cpu] = NULL;
+		per_cpu(cpufreq_boost_pcpu, cpu).c = NULL;
+	}
 }
 
 static int qcom_cpu_resources_init(struct platform_device *pdev,
@@ -876,6 +881,11 @@ static int qcom_cpu_resources_init(struct platform_device *pdev,
 	for_each_cpu(cpu_r, &c->related_cpus)
 		qcom_freq_domain_map[cpu_r] = c;
 
+	/* CPU devices outlive the platform resources, even on probe failure. */
+	ret = devm_add_action_or_reset(dev, qcom_cpufreq_release_domain, c);
+	if (ret)
+		return ret;
+
 	return 0;
 }
 
@@ -923,6 +933,7 @@ static int qcom_resources_init(struct platform_device *pdev)
 		if (ret < 0)
 			return ret;
 
+		of_node_put(args.np);
 		ret = qcom_cpu_resources_init(pdev, cpu, args.args[0],
 					      args.args[1], xo_rate,
 					      cpu_hw_rate);
@@ -1077,6 +1088,7 @@ static int qcom_cpufreq_hw_driver_probe(struct platform_device *pdev)
 
 	rc = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE, "qcom-cpufreq:online",
 				       cpuhp_qcom_online, NULL);
+	hp_registered = !rc;
 	if (rc)
 		dev_err(&pdev->dev, "CPUHP callback setup failed, rc=%d\n", rc);
 
@@ -1095,8 +1107,18 @@ static const struct of_device_id qcom_cpufreq_hw_match[] = {
 	{}
 };
 
+static int qcom_cpufreq_hw_driver_remove(struct platform_device *pdev)
+{
+	if (hp_registered)
+		cpuhp_remove_state_nocalls(CPUHP_AP_ONLINE);
+
+	/* Let ->offline() stop polling before releasing domain resources. */
+	return cpufreq_unregister_driver(&cpufreq_qcom_hw_driver);
+}
+
 static struct platform_driver qcom_cpufreq_hw_driver = {
 	.probe = qcom_cpufreq_hw_driver_probe,
+	.remove = qcom_cpufreq_hw_driver_remove,
 	.driver = {
 		.name = "qcom-cpufreq-hw",
 		.of_match_table = qcom_cpufreq_hw_match,

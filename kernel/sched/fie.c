@@ -10,6 +10,7 @@
 #include <linux/sched/topology.h>
 #include <linux/units.h>
 #include <asm/arch_timer.h>
+#include <asm/cpufeature.h>
 #include <asm/cputype.h>
 #include <asm/perf_event.h>
 #include <asm/sysreg.h>
@@ -40,41 +41,30 @@ static u64 cpu_ramp_up_lat_cntpct __read_mostly = 500 * NSEC_PER_USEC;
 #define cpu_freqs_similar(lower_freq, higher_freq) \
 	((u64)(lower_freq) * 1078 >= (u64)(higher_freq) * 1024)
 
-/*
- * CNTPCT_EL0 arithmetic helpers to avoid overflowing a u64 when converting
- * between ticks and nanoseconds. This avoids needing mult_frac() in a hot path.
- */
-static u64 cntpct_mult __read_mostly;
-static u64 cntpct_div __read_mostly;
+static u64 cpu_max_htd_age __read_mostly;
+static u64 cntpct_rate __read_mostly;
 
-static u64 cntpct_to_ns(u64 cntpct)
+static u64 measured_freq_khz(u64 cycles, u64 ticks)
 {
-	return cntpct * cntpct_mult / cntpct_div;
+	u64 hz;
+
+	if (likely(!check_mul_overflow(cycles, cntpct_rate, &hz)))
+		hz = div64_u64(hz, ticks);
+	else
+		hz = mul_u64_u64_div_u64(cycles, cntpct_rate, ticks);
+
+	return div_u64(hz, HZ_PER_KHZ);
 }
 
 static u64 ns_to_cntpct(u64 ns)
 {
-	return DIV_ROUND_UP_ULL(ns * cntpct_div, cntpct_mult);
+	return DIV_ROUND_UP_ULL(ns * cntpct_rate, NSEC_PER_SEC);
 }
 
 static void calc_cntpct_arith(void)
 {
-	int cd;
-
-	/*
-	 * Calculate lossless arithmetic to convert between timer ticks and
-	 * nanoseconds, extracting all common denominators up through 10.
-	 */
-	cntpct_mult = NSEC_PER_SEC;
-	cntpct_div = arch_timer_get_rate();
-	for (cd = 10; cd > 1; cd--) {
-		while (!(cntpct_mult % cd) && !(cntpct_div % cd)) {
-			cntpct_div /= cd;
-			cntpct_mult /= cd;
-		}
-	}
-
-	/* Compute all nanosecond time intervals in terms of CNTPCT_EL0 ticks */
+	cntpct_rate = arch_timer_get_rate();
+	cpu_max_htd_age = DIV_ROUND_UP_ULL(2 * cntpct_rate, HZ);
 	cpu_min_sample_cntpct = ns_to_cntpct(cpu_min_sample_cntpct);
 	cpu_ramp_up_lat_cntpct = ns_to_cntpct(cpu_ramp_up_lat_cntpct);
 }
@@ -109,6 +99,9 @@ struct cpu_pmu {
 	 */
 	struct pmu_stat *cur_ptr[2] __aligned(16);
 	struct pmu_stat cur[2];
+	bool idle;
+	bool baseline;
+	u64 throttle_after;
 	struct sfd_data {
 		raw_spinlock_t lock;
 		u64 cpu_cyc;
@@ -117,6 +110,7 @@ struct cpu_pmu {
 	} sfd; /* Scale Frequency Data */
 	struct htd_data {
 		u64 start;
+		u64 end;
 		u64 cpu_cyc;
 		u64 const_cyc;
 	} htd; /* Hardware Throttle Data */
@@ -138,7 +132,6 @@ enum cpu_throttle_src {
 };
 
 struct throt_data {
-	struct list_head node;
 	raw_spinlock_t throt_lock;
 	raw_spinlock_t idle_cpu_lock;
 	raw_spinlock_t rate_lock;
@@ -147,12 +140,15 @@ struct throt_data {
 	unsigned int idle_cpus;
 	unsigned int nr_domain_cpus;
 	u64 last_htd_cntpct;
-	int cpu;
+	u64 last_htd_end;
 	struct fie_rate_info rate;
+	u64 ramp_start;
+	unsigned int ramp_rate;
+	unsigned int prev_ramp_rate;
+	unsigned int min_rate[];
 };
 
 static DEFINE_PER_CPU_READ_MOSTLY(struct throt_data *, domain_throt_data);
-static LIST_HEAD(domain_throt_list);
 
 static DEFINE_STATIC_KEY_FALSE(fie_ready);
 static int cpuhp_state;
@@ -179,26 +175,29 @@ static __always_inline bool cpu_supports_amu_const(int cpu)
 
 void fie_init_cpu_domain(const struct cpumask *cpus, unsigned int max_freq)
 {
-	struct throt_data *t;
+	struct throt_data *t = per_cpu(domain_throt_data, cpumask_first(cpus));
 	int cpu;
 
-	for_each_cpu(cpu, cpus)
+	/*
+	 * Qualcomm's clock domains are fixed by the device tree. Reuse the
+	 * same throttle data if CPUFreq registers the hardware again.
+	 */
+	if (!t) {
+		t = kzalloc(struct_size(t, min_rate, nr_cpu_ids),
+			    GFP_KERNEL | __GFP_NOFAIL);
+		memset32(t->cap, UINT_MAX, ARRAY_SIZE(t->cap));
+		raw_spin_lock_init(&t->throt_lock);
+		raw_spin_lock_init(&t->idle_cpu_lock);
+		raw_spin_lock_init(&t->rate_lock);
+		cpumask_copy(&t->cpus, cpus);
+		t->nr_domain_cpus = cpumask_weight(cpus);
+		t->idle_cpus = t->nr_domain_cpus;
+	}
+
+	for_each_cpu(cpu, cpus) {
 		per_cpu(cpu_max_freq, cpu) = max_freq;
-
-	t = kzalloc(sizeof(*t), GFP_KERNEL);
-	BUG_ON(!t);
-	memset32(t->cap, UINT_MAX, ARRAY_SIZE(t->cap));
-	raw_spin_lock_init(&t->throt_lock);
-	raw_spin_lock_init(&t->idle_cpu_lock);
-	raw_spin_lock_init(&t->rate_lock);
-	cpumask_copy(&t->cpus, cpus);
-	t->cpu = cpumask_first(cpus);
-	t->nr_domain_cpus = cpumask_weight(cpus);
-
-	for_each_cpu(cpu, cpus)
 		per_cpu(domain_throt_data, cpu) = t;
-
-	list_add_tail(&t->node, &domain_throt_list);
+	}
 }
 EXPORT_SYMBOL_GPL(fie_init_cpu_domain);
 
@@ -238,8 +237,18 @@ static int create_perf_events(int cpu)
 	for (i = 0; i < PMU_EVT_MAX; i++) {
 		attr.config = pmu_evt_id[i];
 		cpev->pev[i] = create_pev(&attr, cpu);
-		if (WARN_ON(IS_ERR(cpev->pev[i])))
+		if (IS_ERR(cpev->pev[i]))
 			goto release_pevs;
+	}
+
+	/*
+	 * armv8pmu_get_event_idx() may use a programmable counter when
+	 * index zero is busy. fie_pmu_read() reads PMCCNTR_EL0 directly.
+	 */
+	if (READ_ONCE(cpev->pev[CPU_CYCLES]->state) != PERF_EVENT_STATE_ACTIVE ||
+	    READ_ONCE(cpev->pev[CPU_CYCLES]->hw.idx) != 0) {
+		release_perf_events(cpu);
+		return -EBUSY;
 	}
 
 	return 0;
@@ -455,23 +464,15 @@ static void pmu_update_stats(int cpu, struct cpu_pmu *pmu,
 static void update_thermal_pressure(struct throt_data *t,
 				    enum cpu_throttle_src src, unsigned int cap)
 {
-	unsigned int capped_freq = UINT_MAX;
-	int i;
+	unsigned int limit = min(t->cap[CPU_CPUFREQ_THROTTLE], t->cap[CPU_HW_THROTTLE]);
 
-	/*
-	 * Update the thermal pressure for the designated source if it's
-	 * different, and then aggregate the thermal pressure applied by all
-	 * sources. This updates all CPUs within the same clock domain.
-	 */
 	if (t->cap[src] == cap)
 		return;
 
-	t->cap[src] = cap;
-	for (i = 0; i < ARRAY_SIZE(t->cap); i++) {
-		if (t->cap[i] < capped_freq)
-			capped_freq = t->cap[i];
-	}
-	arch_update_hw_pressure(&t->cpus, capped_freq);
+	WRITE_ONCE(t->cap[src], cap);
+	cap = min(t->cap[CPU_CPUFREQ_THROTTLE], t->cap[CPU_HW_THROTTLE]);
+	if (limit != cap)
+		arch_update_hw_pressure(&t->cpus, cap);
 }
 
 void fie_cpufreq_pressure(int cpu, unsigned int cap)
@@ -507,36 +508,87 @@ void fie_cooling_pressure(const struct cpumask *cpus, unsigned int cap)
 }
 EXPORT_SYMBOL_GPL(fie_cooling_pressure);
 
+/* Called with rate_lock held. Only actual rate changes start a ramp. */
+static void fie_update_rate(struct throt_data *t, unsigned int freq)
+{
+	u64 now = arch_counter_get_cntpct();
+	int cpu;
+
+	/*
+	 * Keep the lowest requests in this ramp interval and the previous
+	 * one. A tick may split a series of overlapping transitions.
+	 */
+	if (now - t->ramp_start >= cpu_ramp_up_lat_cntpct) {
+		if (now - t->rate.last_change < cpu_ramp_up_lat_cntpct)
+			t->prev_ramp_rate = t->ramp_rate;
+		else
+			t->prev_ramp_rate = t->rate.freq;
+		t->ramp_start = now;
+		t->ramp_rate = freq;
+	} else {
+		t->ramp_rate = min(t->ramp_rate, freq);
+	}
+
+	/* Each sibling closes its measurement window on its own tick. */
+	if (freq < t->rate.freq) {
+		for_each_cpu(cpu, &t->cpus)
+			t->min_rate[cpu] = min(t->min_rate[cpu], freq);
+	}
+	t->rate.freq = freq;
+	WRITE_ONCE(t->rate.last_change, now);
+	/* Overlapping requests share the first unlatched deadline. */
+	if (!freq)
+		t->rate.set_time = 0;
+	else if (!t->rate.set_time)
+		t->rate.set_time = now;
+}
+
 void fie_rate_set(int cpu, unsigned int freq)
 {
 	struct throt_data *t = per_cpu(domain_throt_data, cpu);
+	unsigned long flags;
 
 	if (!t)
 		return;
 
-	raw_spin_lock(&t->rate_lock);
-	if (!t->rate.set_time)
-		t->rate.set_time = arch_counter_get_cntpct();
-	t->rate.freq = freq;
-	raw_spin_unlock(&t->rate_lock);
+	raw_spin_lock_irqsave(&t->rate_lock, flags);
+	if (freq != t->rate.freq)
+		fie_update_rate(t, freq);
+	raw_spin_unlock_irqrestore(&t->rate_lock, flags);
+
+	if (!freq) {
+		raw_spin_lock_irqsave(&t->throt_lock, flags);
+		update_thermal_pressure(t, CPU_HW_THROTTLE, UINT_MAX);
+		raw_spin_unlock_irqrestore(&t->throt_lock, flags);
+	}
 }
 EXPORT_SYMBOL_GPL(fie_rate_set);
 
-static void fie_rate_info(int cpu, struct fie_rate_info *r)
+static unsigned int fie_rate_info(struct throt_data *t, struct fie_rate_info *r,
+				  int cpu, const struct htd_data *htd)
 {
-	struct throt_data *t = per_cpu(domain_throt_data, cpu);
+	unsigned int floor;
+	u64 ramp_end;
 
 	raw_spin_lock(&t->rate_lock);
 	*r = t->rate;
+	ramp_end = r->last_change + cpu_ramp_up_lat_cntpct;
+	floor = r->freq;
+	if (htd->start < ramp_end)
+		floor = min(floor, t->min_rate[cpu]);
+
+	/* A request still in flight can contribute to the next tick. */
+	t->min_rate[cpu] = htd->end < ramp_end ?
+			   min(t->prev_ramp_rate, t->ramp_rate) : r->freq;
 	raw_spin_unlock(&t->rate_lock);
+	return floor;
 }
 
-static void fie_rate_latched(int cpu, const struct fie_rate_info *cookie)
+static void fie_rate_latched(struct throt_data *t, const struct fie_rate_info *cookie)
 {
-	struct throt_data *t = per_cpu(domain_throt_data, cpu);
-
 	raw_spin_lock(&t->rate_lock);
 	if (t->rate.set_time == cookie->set_time &&
+	    t->rate.last_change == cookie->last_change &&
 	    t->rate.freq == cookie->freq)
 		t->rate.set_time = 0;
 	raw_spin_unlock(&t->rate_lock);
@@ -544,7 +596,7 @@ static void fie_rate_latched(int cpu, const struct fie_rate_info *cookie)
 
 static void reset_htd_data(struct htd_data *htd)
 {
-	htd->cpu_cyc = htd->const_cyc = htd->start = 0;
+	htd->cpu_cyc = htd->const_cyc = htd->start = htd->end = 0;
 }
 
 static void add_htd_data(struct htd_data *htd, const struct pmu_stat *cur,
@@ -552,9 +604,10 @@ static void add_htd_data(struct htd_data *htd, const struct pmu_stat *cur,
 {
 	/* Record the starting time of this sample window */
 	if (!htd->start)
-		htd->start = cur->cntpct;
+		htd->start = prev->cntpct;
 
 	/* Accumulate data for calculating the CPU's frequency */
+	htd->end = cur->cntpct;
 	htd->cpu_cyc += cur->cpu_cyc - prev->cpu_cyc;
 	htd->const_cyc += cur->const_cyc - prev->const_cyc;
 }
@@ -566,9 +619,10 @@ static void update_cpu_hw_throttle(void)
 	struct cpu_pmu *pmu = &per_cpu(cpu_pmu_evs, cpu);
 	struct htd_data *htd = &pmu->htd;
 	struct fie_rate_info rate_info;
-	u64 freq, max_freq, ns;
+	u64 freq, max_freq, ramp_ticks = 0;
+	unsigned int floor;
 
-	if (!t)
+	if (!t || !cpu_active(cpu) || !pmu->cur_ptr[0] || pmu->idle)
 		goto reset_stats;
 
 	/*
@@ -577,13 +631,16 @@ static void update_cpu_hw_throttle(void)
 	 * that checking for hardware throttling is pointless; as such, the
 	 * stats should be reset so that stale data is not carried forward.
 	 */
-	if (htd->const_cyc < cpu_min_sample_cntpct)
-		goto reset_stats;
+	if (htd->start && htd->start < pmu->throttle_after)
+		ramp_ticks = pmu->throttle_after - htd->start;
+	if (htd->const_cyc < cpu_min_sample_cntpct + ramp_ticks)
+		goto no_sample;
 
 	/* Calculate the measured frequency */
 	max_freq = per_cpu(cpu_max_freq, cpu);
-	ns = cntpct_to_ns(htd->const_cyc);
-	freq = min(max_freq, USEC_PER_SEC * htd->cpu_cyc / ns);
+	/* Allow zero cycles during the overlap to bound the post-ramp rate. */
+	freq = measured_freq_khz(htd->cpu_cyc, htd->const_cyc - ramp_ticks);
+	freq = min(max_freq, freq);
 
 	/*
 	 * It may take a while for a CPU frequency change to latch, or the
@@ -602,7 +659,9 @@ static void update_cpu_hw_throttle(void)
 	 * performance, since the scheduler would be otherwise unaware that a
 	 * CPU domain is throttled.
 	 */
-	fie_rate_info(cpu, &rate_info);
+	floor = fie_rate_info(t, &rate_info, cpu, htd);
+	if (!rate_info.freq || htd->end < rate_info.last_change)
+		goto no_sample;
 
 	/*
 	 * Assume the raw measured frequency is the same as the set frequency
@@ -620,19 +679,23 @@ static void update_cpu_hw_throttle(void)
 		 * cpu_ramp_up_lat_cntpct timer ticks to latch before telling
 		 * the scheduler that this CPU domain is throttled.
 		 */
-		if (htd->start < rate_info.set_time + cpu_ramp_up_lat_cntpct)
-			goto reset_stats;
+		if (htd->start < rate_info.set_time + cpu_ramp_up_lat_cntpct &&
+		    (floor == rate_info.freq || htd->start >= rate_info.set_time))
+			goto no_sample;
+		/* A mixed sample can only prove a deficit below every vote. */
+		if (cpu_freqs_similar(freq, floor))
+			goto no_sample;
 	} else {
 		/* Reject sample windows older than the last rate switch */
-		if (htd->start < rate_info.set_time)
-			goto reset_stats;
+		if (ramp_ticks || htd->start < rate_info.last_change)
+			goto no_sample;
 
 		/*
 		 * Notify that the requested rate is now "latched"; i.e., that
 		 * the measured frequency is either at or above the target.
 		 */
 		if (rate_info.set_time)
-			fie_rate_latched(cpu, &rate_info);
+			fie_rate_latched(t, &rate_info);
 
 		/* Indicate there's no hardware throttle detected */
 		freq = UINT_MAX;
@@ -643,12 +706,23 @@ static void update_cpu_hw_throttle(void)
 	 * there's a newer frequency measurement from another CPU in the domain.
 	 */
 	raw_spin_lock(&t->throt_lock);
-	if (htd->start > t->last_htd_cntpct) {
+	if (htd->start > t->last_htd_cntpct &&
+	    READ_ONCE(t->rate.last_change) == rate_info.last_change) {
 		t->last_htd_cntpct = htd->start;
+		t->last_htd_end = htd->end;
 		update_thermal_pressure(t, CPU_HW_THROTTLE, freq);
 	}
 	raw_spin_unlock(&t->throt_lock);
+	goto reset_stats;
 
+no_sample:
+	/* Siblings may alternate short bursts without idling together. */
+	if (READ_ONCE(t->cap[CPU_HW_THROTTLE]) != UINT_MAX) {
+		raw_spin_lock(&t->throt_lock);
+		if (arch_counter_get_cntpct() - t->last_htd_end >= cpu_max_htd_age)
+			update_thermal_pressure(t, CPU_HW_THROTTLE, UINT_MAX);
+		raw_spin_unlock(&t->throt_lock);
+	}
 reset_stats:
 	reset_htd_data(htd);
 }
@@ -656,10 +730,13 @@ reset_stats:
 static void set_cpu_hw_throttle_idle(int cpu, bool idle)
 {
 	struct throt_data *t = per_cpu(domain_throt_data, cpu);
+	struct cpu_pmu *pmu = &per_cpu(cpu_pmu_evs, cpu);
 
-	if (!t)
+	/* An idle exit may be the first callback seen at startup. */
+	if (!t || pmu->idle == idle)
 		return;
 
+	pmu->idle = idle;
 	raw_spin_lock(&t->idle_cpu_lock);
 	if (idle) {
 		/*
@@ -673,6 +750,9 @@ static void set_cpu_hw_throttle_idle(int cpu, bool idle)
 		}
 	} else {
 		t->idle_cpus--;
+		raw_spin_lock(&t->rate_lock);
+		t->min_rate[cpu] = t->rate.freq;
+		raw_spin_unlock(&t->rate_lock);
 	}
 	raw_spin_unlock(&t->idle_cpu_lock);
 }
@@ -680,6 +760,38 @@ static void set_cpu_hw_throttle_idle(int cpu, bool idle)
 static void reset_sfd_data(struct sfd_data *sfd)
 {
 	sfd->cpu_cyc = sfd->const_cyc = sfd->stale = 0;
+}
+
+static bool fie_sample(int cpu, struct cpu_pmu *pmu, struct pmu_stat *cur,
+		       struct pmu_stat *prev)
+{
+	struct sfd_data *sfd = &pmu->sfd;
+
+	pmu_update_stats(cpu, pmu, cur, prev);
+	if (unlikely(!pmu->baseline)) {
+		pmu->baseline = true;
+		pmu->throttle_after = cur->cntpct + cpu_ramp_up_lat_cntpct;
+		return false;
+	}
+	if (likely(cur->cpu_cyc > prev->cpu_cyc &&
+		   cur->const_cyc > prev->const_cyc))
+		return true;
+
+	/* Two reads can fall within the same timer tick. */
+	if (cur->const_cyc == prev->const_cyc && cur->cpu_cyc >= prev->cpu_cyc &&
+	    cur->cntpct - prev->cntpct <= 1)
+		return true;
+
+	/* Both AMU counters may have remained stopped throughout WFI. */
+	if (pmu->idle && cur->cpu_cyc == prev->cpu_cyc &&
+	    cur->const_cyc == prev->const_cyc)
+		return false;
+
+	reset_htd_data(&pmu->htd);
+	raw_spin_lock(&sfd->lock);
+	reset_sfd_data(sfd);
+	raw_spin_unlock(&sfd->lock);
+	return false;
 }
 
 static void add_sfd_data(struct sfd_data *sfd, const struct pmu_stat *cur,
@@ -706,9 +818,18 @@ static void update_freq_scale(int cpu, struct rq *rq, bool local_cpu)
 	struct htd_data *htd = &pmu->htd;
 	struct pmu_stat cur, prev;
 
+	if (!READ_ONCE(pmu->cur_ptr[0]))
+		goto remote;
+
+	/* Timer ticks include WFI even when an IRQ updates the runqueue. */
+	if (local_cpu && pmu->idle && !cpu_supports_amu_const(cpu))
+		local_cpu = false;
+
 	if (local_cpu) {
-		pmu_update_stats(cpu, pmu, &cur, &prev);
-		add_htd_data(htd, &cur, &prev);
+		if (!fie_sample(cpu, pmu, &cur, &prev))
+			goto remote;
+		if (!pmu->idle && cur.cntpct > pmu->throttle_after)
+			add_htd_data(htd, &cur, &prev);
 	}
 
 	/*
@@ -729,12 +850,13 @@ static void update_freq_scale(int cpu, struct rq *rq, bool local_cpu)
 	if (rq->cpu == cpu) {
 		if (sfd->const_cyc >= cpu_min_sample_cntpct) {
 			u64 max_freq = per_cpu(cpu_max_freq, cpu);
-			u64 freq, ns = cntpct_to_ns(sfd->const_cyc);
+			u64 freq;
 
 			/* Report the measured frequency and reset the stats */
-			freq = min(max_freq, USEC_PER_SEC * sfd->cpu_cyc / ns);
-			per_cpu(arch_freq_scale, cpu) =
-				SCHED_CAPACITY_SCALE * freq / max_freq;
+			freq = measured_freq_khz(sfd->cpu_cyc, sfd->const_cyc);
+			freq = min(max_freq, freq);
+			WRITE_ONCE(per_cpu(arch_freq_scale, cpu),
+				   SCHED_CAPACITY_SCALE * freq / max_freq);
 			reset_sfd_data(sfd);
 		} else if (sfd->const_cyc) {
 			/*
@@ -753,6 +875,7 @@ static void update_freq_scale(int cpu, struct rq *rq, bool local_cpu)
 	}
 	raw_spin_unlock(&sfd->lock);
 
+remote:
 	/*
 	 * Update the frequency scale data for the remote CPU when the updated
 	 * runqueue doesn't belong to this CPU. This recursion is bounded.
@@ -827,14 +950,15 @@ static void fie_cpu_idle(int cpu, bool idle)
 		return;
 
 	/* Don't race with CPU hotplug */
-	if (unlikely(!cpu_active(cpu)))
+	if (unlikely(!cpu_active(cpu) || !pmu->cur_ptr[0]))
 		return;
 
-	set_cpu_hw_throttle_idle(cpu, idle);
-
 	if (idle) {
+		set_cpu_hw_throttle_idle(cpu, true);
+
 		/* Update the current counters one last time before idling */
-		pmu_update_stats(cpu, pmu, &cur, &prev);
+		if (!fie_sample(cpu, pmu, &cur, &prev))
+			return;
 
 		/* Accumulate data for calculating the CPU's frequency */
 		raw_spin_lock(&sfd->lock);
@@ -851,8 +975,17 @@ static void fie_cpu_idle(int cpu, bool idle)
 		 * problem for AMU const cycles because it *does* stop
 		 * incrementing while the CPU is idle.
 		 */
-		if (!cpu_supports_amu_const(cpu))
+		if (!cpu_supports_amu_const(cpu)) {
 			pmu_update_stats(cpu, pmu, &cur, NULL);
+			pmu->baseline = true;
+		} else if (fie_sample(cpu, pmu, &cur, &prev)) {
+			/* Keep active AMU cycles, or rebase a reset counter. */
+			raw_spin_lock(&sfd->lock);
+			add_sfd_data(sfd, &cur, &prev);
+			raw_spin_unlock(&sfd->lock);
+		}
+		set_cpu_hw_throttle_idle(cpu, false);
+		pmu->throttle_after = cur.cntpct + cpu_ramp_up_lat_cntpct;
 
 		/* Discard stale hardware throttle detection data */
 		reset_htd_data(htd);
@@ -866,7 +999,16 @@ void fie_idle_enter(void)
 
 void fie_idle_exit(void)
 {
+	unsigned long flags;
+
+	/*
+	 * Qualcomm LPM can return with IRQs enabled. Keep the whole hook,
+	 * including the fie_ready check, serialized with the scheduler tick
+	 * and the synchronous IPI in fie_reboot().
+	 */
+	local_irq_save(flags);
 	fie_cpu_idle(raw_smp_processor_id(), false);
+	local_irq_restore(flags);
 }
 
 static void fie_tick(void)
@@ -886,20 +1028,22 @@ static int fie_cpuhp_up(unsigned int cpu)
 	bool has_amu;
 	int ret;
 
-	/* Detect AMU capabilities at runtime */
-#ifdef CONFIG_ARM64_AMU_EXTN
-	has_amu = this_cpu_has_cap(ARM64_HAS_AMU_EXTN);
-#else
-	has_amu = false;
-#endif
+	/* Do not take over scaling for a policy that failed to start. */
+	if (!cpufreq_cpu_get_raw(cpu) || !per_cpu(cpu_max_freq, cpu))
+		return 0;
+
+	has_amu = cpu_has_amu_feat(cpu) && read_sysreg_s(SYS_AMEVCNTR0_CORE_EL0);
 	per_cpu(cpu_has_amu, cpu) = has_amu;
-	per_cpu(cpu_has_amu_const, cpu) = has_amu;
+	per_cpu(cpu_has_amu_const, cpu) =
+		has_amu && read_sysreg_s(SYS_AMEVCNTR0_CONST_EL0);
 
 	if (!has_amu) {
 		ret = create_perf_events(cpu);
 		if (ret)
-			return ret;
+			return 0;
 	}
+
+	pmu->baseline = false;
 
 	/* Initialize the pointers to the saved CPU stats */
 	pmu->cur_ptr[0] = &pmu->cur[0];
@@ -918,15 +1062,25 @@ static int fie_cpuhp_up(unsigned int cpu)
 	reset_sfd_data(sfd);
 	reset_htd_data(htd);
 
+	topology_clear_scale_freq_source(SCALE_FREQ_SOURCE_ARCH, cpumask_of(cpu));
 	topology_set_scale_freq_source(&fie_sfd, cpumask_of(cpu));
 
-	/* Clear the hardware throttle idle flag for this CPU */
+	/* Account this CPU as active exactly once. */
+	pmu->idle = true;
+	local_irq_disable();
 	set_cpu_hw_throttle_idle(cpu, false);
+	local_irq_enable();
 	return 0;
 }
 
 static int fie_cpuhp_down(unsigned int cpu)
 {
+	struct cpu_pmu *pmu = &per_cpu(cpu_pmu_evs, cpu);
+
+	if (!pmu->cur_ptr[0])
+		return 0;
+
+	pmu->cur_ptr[0] = NULL;
 	topology_clear_scale_freq_source(SCALE_FREQ_SOURCE_ARCH,
 					 cpumask_of(cpu));
 	if (!per_cpu(cpu_has_amu, cpu))
@@ -977,24 +1131,11 @@ static struct notifier_block fie_reboot_nb = {
 
 static int __init fie_init(void)
 {
-	/*
-	 * Delete the arch's scale_freq_data callback to get rid of the
-	 * duplicated work by the arch's callback, since we read the same
-	 * values. This also lets the frequency invariance engine work on cores
-	 * that lack the AMU const cycles counter, since we use a workaround for
-	 * such CPUs by using cpuidle callbacks to deduct time spent in WFE/WFI,
-	 * which is good enough despite not tracking WFE/WFI usage outside of
-	 * cpuidle (such as WFE/WFI usage in __delay()).
-	 *
-	 * A new scale_freq_data callback is installed in fie_cpuhp_up().
-	 */
-	topology_clear_scale_freq_source(SCALE_FREQ_SOURCE_ARCH,
-					 cpu_possible_mask);
-
 	/* Register the CPU hotplug notifier with calls to all online CPUs */
 	cpuhp_state = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "fie",
 					fie_cpuhp_up, fie_cpuhp_down);
-	BUG_ON(cpuhp_state <= 0);
+	if (cpuhp_state < 0)
+		return cpuhp_state;
 
 	/* Precompute arithmetic to convert between ticks and nanoseconds */
 	calc_cntpct_arith();

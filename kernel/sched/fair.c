@@ -5650,6 +5650,12 @@ static inline int cfs_rq_throttled(struct cfs_rq *cfs_rq)
 	return cfs_bandwidth_used() && cfs_rq->throttled;
 }
 
+bool cfs_task_throttled(struct task_struct *p)
+{
+	return cfs_bandwidth_used() &&
+		cpu_rq(task_cpu(p))->cfs.throttle_count;
+}
+
 /* check whether cfs_rq, or any parent, is throttled */
 static inline int throttled_hierarchy(struct cfs_rq *cfs_rq)
 {
@@ -6373,6 +6379,11 @@ static inline int cfs_rq_throttled(struct cfs_rq *cfs_rq)
 static inline int throttled_hierarchy(struct cfs_rq *cfs_rq)
 {
 	return 0;
+}
+
+bool cfs_task_throttled(struct task_struct *p)
+{
+	return false;
 }
 
 static inline int throttled_lb_pair(struct task_group *tg,
