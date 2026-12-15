@@ -5652,7 +5652,8 @@ static inline int cfs_rq_throttled(struct cfs_rq *cfs_rq)
 
 bool cfs_task_throttled(struct task_struct *p)
 {
-	return cfs_bandwidth_used() && p->throttled;
+	return cfs_bandwidth_used() &&
+		cpu_rq(task_cpu(p))->cfs.throttle_count;
 }
 
 /* check whether cfs_rq, or any parent, is throttled */
