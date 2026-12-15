@@ -183,11 +183,14 @@ struct scan_control {
 
 /*
  * From 0 .. 200.  Higher means more swappy.
- * E404: 200 for the MGLRU experiment (MGLRU weighs anon gain as
- * swappiness and file gain as 200 - swappiness). Userspace can only
- * read /proc/sys/vm/swappiness, it cannot change it.
+ * E404: 80, matching renoroi (mainline default is 60). The old
+ * experiment value of 200 made MGLRU evict anon pages far ahead of
+ * file pages at any pressure, churning pages through zRAM (LZ4
+ * compress/decompress CPU) while the pressure read normal.
+ * Userspace can only read /proc/sys/vm/swappiness, it cannot
+ * change it.
  */
-int vm_swappiness = 200;
+int vm_swappiness = 80;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
