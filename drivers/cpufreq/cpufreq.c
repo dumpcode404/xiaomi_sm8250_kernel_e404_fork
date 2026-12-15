@@ -512,7 +512,8 @@ EXPORT_SYMBOL_GPL(cpufreq_disable_fast_switch);
 
 unsigned int __resolve_freq(struct cpufreq_policy *policy,
 			    unsigned int target_freq,
-			    unsigned int relation)
+			    unsigned int relation,
+			    unsigned int *idx_p)
 {
 	unsigned int idx;
 
@@ -522,8 +523,8 @@ unsigned int __resolve_freq(struct cpufreq_policy *policy,
 		return target_freq;
 
 	idx = cpufreq_frequency_table_target(policy, target_freq, relation);
-	policy->cached_resolved_idx = idx;
-	policy->cached_target_freq = target_freq;
+	if (idx_p)
+		*idx_p = idx;
 	return policy->freq_table[idx].frequency;
 }
 
@@ -540,20 +541,21 @@ unsigned int __resolve_freq(struct cpufreq_policy *policy,
 unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
 					 unsigned int target_freq)
 {
+	if (cpufreq_driver->target_index) {
+		policy->cached_target_freq = __resolve_freq(policy, target_freq,
+						CPUFREQ_RELATION_L,
+						&policy->cached_resolved_idx);
+		return policy->cached_target_freq;
+	}
+
 	target_freq = clamp_val(target_freq, policy->min, policy->max);
 	policy->cached_target_freq = target_freq;
 
-	if (cpufreq_driver->target_index) {
-		int idx;
-
-		idx = cpufreq_frequency_table_target(policy, target_freq,
-						     CPUFREQ_RELATION_L);
-		policy->cached_resolved_idx = idx;
-		return policy->freq_table[idx].frequency;
+	if (cpufreq_driver->resolve_freq) {
+		policy->cached_target_freq =
+			cpufreq_driver->resolve_freq(policy, target_freq);
+		return policy->cached_target_freq;
 	}
-
-	if (cpufreq_driver->resolve_freq)
-		return cpufreq_driver->resolve_freq(policy, target_freq);
 
 	return target_freq;
 }
@@ -2455,8 +2457,6 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 	arch_set_min_freq_scale(policy->related_cpus, policy->min,
 				policy->cpuinfo.max_freq);
 
-	policy->cached_target_freq = UINT_MAX;
-
 	pr_debug("new min and max freqs are %u - %u kHz\n",
 		 policy->min, policy->max);
 
@@ -2481,6 +2481,12 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 		cpufreq_stop_governor(policy);
 		cpufreq_exit_governor(policy);
 	}
+
+	/*
+	 * Initialize cached_target_freq while no governor is running to avoid
+	 * racing with cpufreq_driver_resolve_freq(), which updates it.
+	 */
+	policy->cached_target_freq = UINT_MAX;
 
 	/* start new governor */
 	policy->governor = new_policy->governor;

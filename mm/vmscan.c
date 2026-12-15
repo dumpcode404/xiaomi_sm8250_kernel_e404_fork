@@ -183,11 +183,16 @@ struct scan_control {
 
 /*
  * From 0 .. 200.  Higher means more swappy.
- * E404: 200 for the MGLRU experiment (MGLRU weighs anon gain as
- * swappiness and file gain as 200 - swappiness). Userspace can only
- * read /proc/sys/vm/swappiness, it cannot change it.
+ * E404: 60, the upstream mainline default. (Renoroi ships 80,
+ * but tuned for its SLMK-based reclaim; this tree runs MGLRU
+ * with Simple LMK off, so the mainline balance applies.) The old
+ * experiment value of 200 made MGLRU evict anon pages far ahead
+ * of file pages at any pressure, churning pages through zRAM
+ * (LZ4 compress/decompress CPU) while the pressure read normal.
+ * Userspace can tune it via /proc/sys/vm/swappiness (0..200),
+ * as upstream allows.
  */
-int vm_swappiness = 200;
+int vm_swappiness = 60;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
@@ -5840,7 +5845,6 @@ static int __init init_lru_gen(void)
 {
 	BUILD_BUG_ON(MIN_NR_GENS + 1 >= MAX_NR_GENS);
 	BUILD_BUG_ON(BIT(LRU_GEN_WIDTH) <= MAX_NR_GENS);
-	WRITE_ONCE(lru_gen_min_ttl, msecs_to_jiffies(500));
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
 		pr_err("lru_gen: failed to create sysfs group\n");
 
