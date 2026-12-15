@@ -362,6 +362,7 @@ static const struct bpf_func_proto *bpf_get_probe_write_proto(void)
 BPF_CALL_5(bpf_trace_printk, char *, fmt, u32, fmt_size, u64, arg1,
 	   u64, arg2, u64, arg3)
 {
+#ifndef CONFIG_DISABLE_TRACE_PRINTK
 	bool str_seen = false;
 	int mod[3] = {};
 	int fmt_cnt = 0;
@@ -470,6 +471,9 @@ BPF_CALL_5(bpf_trace_printk, char *, fmt, u32, fmt_size, u64, arg1,
 	      : __BPF_ARG2_TP((u32)arg3, ##__VA_ARGS__)))
 
 	return __BPF_TP_EMIT();
+#else
+	return 0;
+#endif
 }
 
 static const struct bpf_func_proto bpf_trace_printk_proto = {
