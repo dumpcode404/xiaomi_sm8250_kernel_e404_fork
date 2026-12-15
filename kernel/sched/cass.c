@@ -329,6 +329,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		struct cass_cpu_cand *curr = &cands[cidx];
 		struct cpuidle_state *idle_state;
 		struct rq *rq = cpu_rq(cpu);
+		unsigned long eff_min = uc_min;
 		bool is_idle, truly_idle, sync_idle;
 
 		/* The prime CPU cannot displace an eligible idle CPU. */
@@ -408,10 +409,14 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 			curr->exit_lat = 0;
 		}
 
+		/* A runnable SCHED_IDLE task still contributes to rq->uclamp. */
+		if (!sync_idle && uclamp_is_used() && !uclamp_rq_is_idle(rq))
+			eff_min = max(eff_min, uclamp_rq_get(rq, UCLAMP_MIN));
+
 		cass_cpu_util(curr, p_cpu, p_avg, p_est,
 			      sync_fair && cpu == this_cpu,
 			      truly_idle || (sync_idle && sync_fair),
-			      uc_min);
+			      eff_min);
 
 		/* Check remaining capacity unless an explicit cap fits. */
 		curr->fits = fits_capacity(p_util, curr->cpu) ||
