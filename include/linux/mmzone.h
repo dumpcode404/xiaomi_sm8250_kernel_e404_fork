@@ -956,6 +956,7 @@ typedef struct pglist_data {
 	wait_queue_head_t kcompressd_wait[MAX_KCOMPRESSD_THREADS];
 	struct task_struct *kcompressd[MAX_KCOMPRESSD_THREADS];
 	struct kfifo kcompress_fifo[MAX_KCOMPRESSD_THREADS];
+	spinlock_t kcompress_fifo_lock[MAX_KCOMPRESSD_THREADS];
 
 #ifdef CONFIG_COMPACTION
 	int kcompactd_max_order;
