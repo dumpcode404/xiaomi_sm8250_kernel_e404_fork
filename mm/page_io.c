@@ -12,8 +12,12 @@
  */
 
 #include <linux/mm.h>
+#include <linux/init.h>
 #include <linux/kernel_stat.h>
 #include <linux/kthread.h>
+#include <linux/memory_hotplug.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/gfp.h>
 #include <linux/pagemap.h>
 #include <linux/swap.h>
@@ -250,10 +254,82 @@ bad_bmap:
  */
 int vm_kcompressd __read_mostly = KCOMPRESS_FIFO_SIZE;
 
+struct kcompressd_stats {
+	spinlock_t lock;
+	unsigned long queued;
+	unsigned long worker;
+	unsigned long assisted;
+	unsigned long fallback;
+	unsigned int peak;
+};
+
+static struct kcompressd_stats kcompressd_stats[MAX_NUMNODES];
+
+static int __init kcompressd_stats_init(void)
+{
+	int nid;
+
+	for (nid = 0; nid < MAX_NUMNODES; nid++)
+		spin_lock_init(&kcompressd_stats[nid].lock);
+	return 0;
+}
+early_initcall(kcompressd_stats_init);
+
+#ifdef CONFIG_PROC_FS
+static int kcompressd_show(struct seq_file *m, void *v)
+{
+	int nid;
+
+	seq_printf(m, "limit %d\n", READ_ONCE(vm_kcompressd));
+	get_online_mems();
+	for_each_node_state(nid, N_MEMORY) {
+		pg_data_t *pgdat = NODE_DATA(nid);
+		struct kcompressd_stats *stats = &kcompressd_stats[nid];
+		unsigned long queued, worker, assisted, fallback;
+		unsigned int peak, depth = 0;
+		unsigned long flags;
+		bool running = false;
+		int hid;
+
+		spin_lock_irqsave(&stats->lock, flags);
+		queued = stats->queued;
+		worker = stats->worker;
+		assisted = stats->assisted;
+		fallback = stats->fallback;
+		peak = stats->peak;
+		spin_unlock_irqrestore(&stats->lock, flags);
+
+		for (hid = 0; hid < MAX_KCOMPRESSD_THREADS; hid++) {
+			if (!READ_ONCE(pgdat->kcompressd[hid]))
+				continue;
+			running = true;
+			depth += kfifo_len(&pgdat->kcompress_fifo[hid]) /
+				 sizeof(struct page *);
+		}
+
+		seq_printf(m, "node %d running %d depth %u peak %u\n",
+			   nid, running, depth, peak);
+		seq_printf(m, "queued %lu worker %lu assisted %lu fallback %lu\n",
+			   queued, worker, assisted, fallback);
+	}
+	put_online_mems();
+	return 0;
+}
+
+static int __init kcompressd_proc_init(void)
+{
+	if (IS_ENABLED(CONFIG_ZRAM))
+		proc_create_single("kcompressd", 0400, NULL, kcompressd_show);
+	return 0;
+}
+late_initcall(kcompressd_proc_init);
+#endif
+
 static bool swap_sched_async_compress(struct page *page)
 {
 	struct swap_info_struct *sis;
 	pg_data_t *pgdat = page_pgdat(page);
+	struct kcompressd_stats *stats = &kcompressd_stats[pgdat->node_id];
 	static atomic_t rr_cursor = ATOMIC_INIT(0);
 	unsigned int start_hid, i, limit;
 	unsigned long flags;
@@ -291,6 +367,16 @@ static bool swap_sched_async_compress(struct page *page)
 		    kfifo_avail(&pgdat->kcompress_fifo[hid]) >= sizeof(page))
 			queued = kfifo_in(&pgdat->kcompress_fifo[hid], &page,
 					  sizeof(page));
+		if (queued) {
+			unsigned int depth;
+
+			depth = kfifo_len(&pgdat->kcompress_fifo[hid]) /
+				sizeof(struct page *);
+			spin_lock(&stats->lock);
+			stats->queued++;
+			stats->peak = max(stats->peak, depth);
+			spin_unlock(&stats->lock);
+		}
 		spin_unlock_irqrestore(&pgdat->kcompress_fifo_lock[hid], flags);
 		if (queued) {
 			wake_up_interruptible(&pgdat->kcompressd_wait[hid]);
@@ -298,6 +384,9 @@ static bool swap_sched_async_compress(struct page *page)
 		}
 	}
 
+	spin_lock(&stats->lock);
+	stats->fallback++;
+	spin_unlock(&stats->lock);
 	return false;
 }
 
@@ -337,6 +426,7 @@ static int kcompressd(void *p)
 {
 	struct kcompressd_data *kcd = (struct kcompressd_data *)p;
 	pg_data_t *pgdat = kcd->pgdat;
+	struct kcompressd_stats *stats = &kcompressd_stats[pgdat->node_id];
 	int hid = kcd->hid;
 	struct page *page;
 	struct writeback_control wbc = {
@@ -365,6 +455,9 @@ static int kcompressd(void *p)
 				      &page, sizeof(page))) {
 				__swap_writepage(page, &wbc,
 						 end_swap_bio_write);
+				spin_lock(&stats->lock);
+				stats->worker++;
+				spin_unlock(&stats->lock);
 				cond_resched();
 			}
 		}
@@ -384,6 +477,7 @@ static int kcompressd(void *p)
  */
 static void kcompressd_drain_queue(pg_data_t *pgdat, int hid)
 {
+	struct kcompressd_stats *stats = &kcompressd_stats[pgdat->node_id];
 	struct page *page;
 	struct writeback_control wbc = {
 		.sync_mode = WB_SYNC_NONE,
@@ -401,6 +495,9 @@ static void kcompressd_drain_queue(pg_data_t *pgdat, int hid)
 				&page, sizeof(page)))
 			break;
 		__swap_writepage(page, &wbc, end_swap_bio_write);
+		spin_lock(&stats->lock);
+		stats->worker++;
+		spin_unlock(&stats->lock);
 		cond_resched();
 	}
 }
