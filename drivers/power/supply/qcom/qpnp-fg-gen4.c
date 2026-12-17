@@ -1227,6 +1227,17 @@ static int fg_gen4_get_prop_soc_scale(struct fg_gen4_chip *chip)
 	fg_dbg(fg, FG_FVSS, "Vbatt now=%d Vbatt avg=%d Vbatt res=%d\n",
 		chip->vbatt_now, chip->vbatt_avg, chip->vbatt_res);
 
+	if (chip->vbatt_avg > 3650) {
+		if (chip->dt.rapid_soc_dec_en && chip->rapid_soc_dec_en) {
+			rc = fg_gen4_rapid_soc_config(chip, false);
+			if (rc < 0)
+				return rc;
+			chip->rapid_soc_dec_en = false;
+		} else if (!chip->dt.rapid_soc_dec_en) {
+			chip->vbatt_low = false;
+		}
+	}
+
 	return rc;
 }
 
