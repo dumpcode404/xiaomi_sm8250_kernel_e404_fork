@@ -3266,7 +3266,7 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		 val->intval = chg->cp_to_sw_status;
 		break;
 	default:
-		pr_debug("batt power supply prop %d not supported\n", psp);
+		pr_debug_ratelimited("batt power supply prop %d not supported\n", psp);
 		return -EINVAL;
 	}
 
