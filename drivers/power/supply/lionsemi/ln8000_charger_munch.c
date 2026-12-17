@@ -1076,6 +1076,8 @@ static int ln8000_charger_get_property(struct power_supply *psy,
 			ln_info("ti_reg_status: intavl=0x%x\n", val->intval);
 		}
 		break;
+	case POWER_SUPPLY_PROP_TI_SET_BUS_PROTECTION_FOR_QC3:
+		return -ENODATA;
 	case POWER_SUPPLY_PROP_TI_RESET_CHECK:
 		ln8000_check_regmap_data(info);
 		break;
