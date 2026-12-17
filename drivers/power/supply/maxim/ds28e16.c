@@ -271,9 +271,10 @@ int DS28E16_standard_cmd_flow(unsigned char *write_buf, int delay_ms,
 	?< wait for reset>
 	'''''''''''''''''''''''*/
 
-	if ((ow_reset()) != 0) {
+	/* Retry presence only, before a non-idempotent command can run. */
+	if (ow_reset() && ow_reset()) {
 		ds_err("Failed to reset ds28e16!\n");
-		goto final_reset;
+		return ERROR_NO_DEVICE;
 	}
 
 	write_byte(CMD_SKIP_ROM);
@@ -320,10 +321,6 @@ int DS28E16_standard_cmd_flow(unsigned char *write_buf, int delay_ms,
 
 	memcpy(read_buf, buf, *read_len);
 	return DS_TRUE;
-
-final_reset:
-	ow_reset();
-	return ERROR_NO_DEVICE;
 }
 
 //--------------------------------------------------------------------------
