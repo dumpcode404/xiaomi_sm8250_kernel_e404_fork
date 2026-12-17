@@ -4831,7 +4831,7 @@ static ssize_t usbpd_verifed_store(struct device *dev,
 	struct usbpd *pd = dev_get_drvdata(dev);
 	int val, ret;
 
-	if (pd->current_pr == PR_NONE)
+	if (pd->current_pr != PR_SINK)
 		return size;
 
 	if (sscanf(buf, "%d\n", &val) != 1) {
@@ -4893,6 +4893,11 @@ static ssize_t verify_process_store(struct device *dev,
 	if (sscanf(buf, "%d\n", &val) != 1) {
 		pd->verify_process = 0;
 		return -EINVAL;
+	}
+
+	if (pd->current_pr != PR_SINK) {
+		pd->verify_process = false;
+		return size;
 	}
 
 	pd->verify_process = !!val;
@@ -5512,6 +5517,10 @@ static void usbpd_fixed_pdo_workfunc(struct work_struct *w)
 	struct usbpd *pd = container_of(w, struct usbpd, fixed_pdo_work.work);
 	union power_supply_propval val = {0};
 	int ret;
+
+	/* A power role swap can invalidate a queued sink request. */
+	if (pd->current_pr != PR_SINK)
+		return;
 
 	ret = power_supply_get_property(pd->usb_psy,
 			POWER_SUPPLY_PROP_PD_ACTIVE, &val);
