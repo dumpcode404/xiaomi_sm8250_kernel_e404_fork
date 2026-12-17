@@ -5010,6 +5010,13 @@ retry:
 	if (current->flags & PF_MEMALLOC)
 		goto nopage;
 
+	/* A reserve retry replaces alloc_flags, including ALLOC_HIGH. */
+	if (!reserve_flags && !(gfp_mask & __GFP_NOMEMALLOC) &&
+	    !(alloc_flags & ALLOC_HIGH) && task_is_critical()) {
+		alloc_flags |= ALLOC_HIGH;
+		goto retry;
+	}
+
 	/* Try direct reclaim and then allocating */
 	if (!used_vmpressure)
 		used_vmpressure = vmpressure_inc_users(order);
