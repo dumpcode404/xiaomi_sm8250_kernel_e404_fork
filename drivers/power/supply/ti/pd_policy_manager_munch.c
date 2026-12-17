@@ -1556,11 +1556,13 @@ reg[%d-%d-%d-%d-%d],step[%d-%d-%d-%d-%d-%d-%d-%d],pmconfig[%d-%d-%d,%d-%d-%d-%d]
 	} else if (unsupport_pps_status) {
 		pr_debug("unsupport pps charger.\n");
 		return PM_ALGO_RET_UNSUPPORT_PPSTA;
-	} else if (pdpm->sw.night_charging) {
-		pr_debug("night charging enabled[%d]\n", pdpm->sw.night_charging);
-		return PM_ALGO_RET_NIGHT_CHARGING;
 	} else if (pm_config.cp_sec_enable) {
 		pdpm->master_ibus_below_critical_low_count = 0;
+	}
+
+	if (pdpm->sw.night_charging) {
+		pr_debug("night charging enabled[%d]\n", pdpm->sw.night_charging);
+		return PM_ALGO_RET_NIGHT_CHARGING;
 	}
 
 	if (pdpm->cp.bms_vbat_mv > pm_config.bat_volt_lp_lmt - TAPER_VOL_HYS
