@@ -1865,9 +1865,9 @@ static int read_compressed_page(struct zram *zram, struct folio *folio, u32 inde
 	else
 		src = zs_obj_read_begin(zram->mem_pool, handle, size,
 					zstrm->local_copy);
-	dst = kmap_local_folio(folio, 0);
+	dst = kmap(&folio->page);
 	ret = zcomp_decompress(comp, zstrm, src, size, dst);
-	kunmap_local(dst);
+	kunmap(&folio->page);
 	zs_obj_read_end(zram->mem_pool, handle, size, src);
 	if (mode == ZCOMP_DSTRM_SHARED)
 		put_cpu_var(zram_bounce_buffer);
@@ -2037,10 +2037,10 @@ static int zram_write_page(struct zram *zram, struct folio *folio, u32 index)
 		return -ENOMEM;
 
 	zstrm = zcomp_cstrm_get(zram->comps[ZRAM_PRIMARY_COMP]);
-	mem = kmap_local_folio(folio, 0);
+	mem = kmap(&folio->page);
 	ret = zcomp_compress(zram->comps[ZRAM_PRIMARY_COMP], zstrm,
 			     mem, &comp_len);
-	kunmap_local(mem);
+	kunmap(&folio->page);
 
 	if (unlikely(ret)) {
 		zcomp_cstrm_put(zstrm);
@@ -2239,10 +2239,10 @@ static int recompress_slot(struct zram *zram, u32 index, struct folio *folio,
 			continue;
 
 		zstrm = zcomp_cstrm_get(zram->comps[prio]);
-		src = kmap_local_folio(folio, 0);
+		src = kmap(&folio->page);
 		ret = zcomp_compress(zram->comps[prio], zstrm,
 				     src, &comp_len_new);
-		kunmap_local(src);
+		kunmap(&folio->page);
 
 		if (ret) {
 			zcomp_cstrm_put(zstrm);
