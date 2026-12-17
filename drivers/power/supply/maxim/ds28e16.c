@@ -140,6 +140,7 @@ unsigned char crc_low_first(unsigned char *ptr, unsigned char len)
 short Read_RomID(unsigned char *RomID)
 {
 	unsigned char i;
+	unsigned char id[8];
 	unsigned char crc = 0x00;
 
 	/*if (flag_mi_romid == 2) {
@@ -156,21 +157,21 @@ short Read_RomID(unsigned char *RomID)
 	write_byte(CMD_READ_ROM);
 	Delay_us(10);
 	for (i = 0; i < 8; i++)
-		RomID[i] = read_byte();
+		id[i] = read_byte();
 
-	ds_dbg("RomID = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-	RomID[0], RomID[1], RomID[2], RomID[3],
-	RomID[4], RomID[5], RomID[6], RomID[7]);
+	ds_dbg("RomID = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n", id[0],
+		id[1], id[2], id[3], id[4], id[5], id[6],
+		id[7]);
 
-	crc = crc_low_first(RomID, 7);
+	crc = crc_low_first(id, 7);
 	ds_dbg("crc_low_first = %02x\n", crc);
 
-	if (crc == RomID[7]) {
+	if (crc == id[7]) {
 		if (flag_mi_status == 0)
 			flag_mi_romid = 1;
 		else
 			flag_mi_romid = 2;
-		memcpy(mi_romid, RomID, 8);
+		memcpy(RomID, id, sizeof(id));
 		return DS_TRUE;
 	} else {
 		return DS_FALSE;
@@ -406,11 +407,13 @@ int DS28E16_cmd_readStatus(unsigned char *data)
 	write_buf[write_len++] = len_byte;
 	write_buf[write_len++] = CMD_READ_STATUS;
 
-	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_READ*tm,
-		read_buf, &read_len, write_len)) {
+	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_READ * tm,
+				      read_buf, &read_len, write_len) == DS_TRUE) {
 		if (read_buf[0] == RESULT_SUCCESS) {
 			last_result_byte = read_buf[0];
-			memcpy(data, &read_buf[1], 8);
+			/* Seven response bytes include the result byte. */
+			memset(data, 0, sizeof(mi_status));
+			memcpy(data, &read_buf[1], read_len - 1);
 			flag_mi_status = 1;
 			memcpy(mi_status, data, 8);
 			MANID[0] = data[4];
@@ -491,8 +494,8 @@ int DS28E16_cmd_readMemory(int pg, unsigned char *data)
 	write_buf[write_len++] = CMD_READ_MEM;
 	write_buf[write_len++] = pagenum;
 
-	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_READ*tm,
-		read_buf, &read_len, write_len)) {
+	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_READ * tm,
+				      read_buf, &read_len, write_len) == DS_TRUE) {
 		if (read_len == 33) {
 			last_result_byte = read_buf[0];
 			if (read_buf[0] == RESULT_SUCCESS) {
@@ -580,8 +583,8 @@ int DS28E16_cmd_writeMemory(int pg, unsigned char *data)
 	memcpy(&write_buf[write_len], data, 16);
 	write_len += 16;
 
-	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_WRITE*tm,
-		read_buf, &read_len, write_len)) {
+	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_WRITE * tm,
+				      read_buf, &read_len, write_len) == DS_TRUE) {
 		/*if (read_len == 1) {
 			last_result_byte = read_buf[0];
 			if (read_buf[0] == RESULT_SUCCESS){
@@ -640,7 +643,8 @@ int DS28E16_cmd_decrementCounter(void)
 	write_buf[write_len++] = 1;
 	write_buf[write_len++] = CMD_DECREMENT_CNT;
 
-	if (DS28E16_standard_cmd_flow(write_buf, 50, read_buf, &read_len, write_len)) {
+	if (DS28E16_standard_cmd_flow(write_buf, 50, read_buf, &read_len,
+				      write_len) == DS_TRUE) {
 		if (read_len == 1) {
 			last_result_byte = read_buf[0];
 			if (read_buf[0] == RESULT_SUCCESS)
@@ -690,8 +694,8 @@ int DS28E16_cmd_setPageProtection(int page, unsigned char prot)
 	write_buf[write_len++] = page & 0x03;
 	write_buf[write_len++] = prot & 0x03;
 
-	if (DS28E16_standard_cmd_flow(write_buf,
-	DELAY_DS28E16_EE_WRITE*tm, read_buf, &read_len, write_len)) {
+	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_WRITE * tm,
+				      read_buf, &read_len, write_len) == DS_TRUE) {
 		if (read_len == 1) {
 			last_result_byte = read_buf[0];
 			if (read_buf[0] == RESULT_SUCCESS)
@@ -731,8 +735,8 @@ int DS28E16_cmd_device_disable(int op, unsigned char *password)
 	memcpy(&write_buf[write_len], password, 8);
 	write_len += 8;
 
-	if (DS28E16_standard_cmd_flow(write_buf,
-	DELAY_DS28E16_EE_WRITE, read_buf, &read_len, write_len)) {
+	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_WRITE,
+				      read_buf, &read_len, write_len) == DS_TRUE) {
 		if (read_len == 1) {
 			last_result_byte = read_buf[0];
 			if (read_buf[0] == RESULT_SUCCESS)
@@ -782,7 +786,8 @@ unsigned char *challenge, unsigned char *hmac)
 	for (i = 0; i < 35; i++)
 		ds_dbg("write_buf[%d] = %02x ", i, write_buf[i]);
 
-	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_WRITE, read_buf, &read_len, write_len)) {
+	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_WRITE,
+				      read_buf, &read_len, write_len) == DS_TRUE) {
 		last_result_byte = read_buf[0];
 		if (read_buf[0] == RESULT_SUCCESS) {
 			memcpy(hmac, &read_buf[1], 32);
@@ -837,7 +842,7 @@ int pg, unsigned char *partial)
 		ds_dbg("write_buf[%d] = %02x ", i, write_buf[i]);
 
 	if (DS28E16_standard_cmd_flow(write_buf, DELAY_DS28E16_EE_WRITE,
-	read_buf, &read_len, write_len)) {
+				      read_buf, &read_len, write_len) == DS_TRUE) {
 		last_result_byte = read_buf[0];
 		if (read_buf[0] == RESULT_SUCCESS)
 			return DS_TRUE;
@@ -1036,60 +1041,61 @@ static int verify_get_property(struct power_supply *psy, enum power_supply_prope
 		break;
 	case POWER_SUPPLY_PROP_ROMID:
 		ret = Read_RomID(mi_romid);
-		if (ret != DS_TRUE)
+		if (ret != DS_TRUE) {
 			ds_err("ROM ID read failed: %d\n", ret);
-		else
-			ds_dbg("get RomID = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-			       mi_romid[0], mi_romid[1], mi_romid[2], mi_romid[3],
-			       mi_romid[4], mi_romid[5], mi_romid[6], mi_romid[7]);
-		memcpy(val->arrayval, mi_romid, 8);
-		if (ret != DS_TRUE)
 			return -EAGAIN;
+		}
+		ds_dbg("get RomID = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
+		       mi_romid[0], mi_romid[1], mi_romid[2], mi_romid[3],
+		       mi_romid[4], mi_romid[5], mi_romid[6], mi_romid[7]);
+		memcpy(val->arrayval, mi_romid, 8);
 		break;
 	case POWER_SUPPLY_PROP_CHIP_OK:
 		ret = Read_RomID(mi_romid);
-		if (ret != DS_TRUE)
+		if (ret != DS_TRUE) {
 			ds_err("ROM ID read failed: %d\n", ret);
-		else
-			ds_dbg("get chip_ok read RomID = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
-			       mi_romid[0], mi_romid[1], mi_romid[2], mi_romid[3],
-			       mi_romid[4], mi_romid[5], mi_romid[6], mi_romid[7]);
-		if ((mi_romid[0] == 0x9f) && (mi_romid[6] == 0x04) && ((mi_romid[5] & 0xf0) == 0xf0))
+			return -EAGAIN;
+		}
+		ds_dbg("get chip_ok read RomID = %02x,%02x,%02x,%02x,%02x,%02x,%02x,%02x\n",
+		       mi_romid[0], mi_romid[1], mi_romid[2], mi_romid[3],
+		       mi_romid[4], mi_romid[5], mi_romid[6], mi_romid[7]);
+		if ((mi_romid[0] == 0x9f) && (mi_romid[6] == 0x04) &&
+		    ((mi_romid[5] & 0xf0) == 0xf0))
 			val->intval = true;
 		else
 			val->intval = false;
 		break;
 	case POWER_SUPPLY_PROP_DS_STATUS:
 		ret = DS28E16_cmd_readStatus(buf);
-		memcpy(val->arrayval, buf, 8);
 		if (ret != DS_TRUE)
 			return -EAGAIN;
+		memcpy(val->arrayval, buf, 8);
 		break;
 	case POWER_SUPPLY_PROP_PAGEDATA:
 		ret = DS28E16_cmd_readMemory(pagenumber, buf);
-		memcpy(val->arrayval, buf, 16);
 		if (ret != DS_TRUE)
 			return -EAGAIN;
+		memcpy(val->arrayval, buf, 16);
 		break;
 	case POWER_SUPPLY_PROP_PAGE0_DATA:
 		ret = DS28E16_cmd_readMemory(0, buf);
-		memcpy(val->arrayval, buf, 16);
 		if (ret != DS_TRUE)
 			return -EAGAIN;
+		memcpy(val->arrayval, buf, 16);
 		break;
 	case POWER_SUPPLY_PROP_PAGE1_DATA:
 		ret = DS28E16_cmd_readMemory(1, buf);
-		memcpy(val->arrayval, buf, 16);
 		if (ret != DS_TRUE)
 			return -EAGAIN;
+		memcpy(val->arrayval, buf, 16);
 		break;
 	case POWER_SUPPLY_PROP_MAXIM_BATT_CYCLE_COUNT:
 		ret = ds28el16_get_page_data_retry(DC_PAGE, pagedata);
-		if (ret == DS_TRUE) {
-			data->cycle_count = (pagedata[2] << 16) + (pagedata[1] << 8)
-						+ pagedata[0];
-			val->intval = DC_INIT_VALUE - data->cycle_count;
-		}
+		if (ret != DS_TRUE)
+			return -EAGAIN;
+		data->cycle_count = (pagedata[2] << 16) +
+				    (pagedata[1] << 8) + pagedata[0];
+		val->intval = DC_INIT_VALUE - data->cycle_count;
 		break;
 	default:
 		ds_dbg("unsupported property %d\n", psp);
@@ -1136,7 +1142,8 @@ static int verify_set_property(struct power_supply *psy,
 		auth_BDCONST   = val->intval;
 		break;
 	case POWER_SUPPLY_PROP_MAXIM_BATT_CYCLE_COUNT:
-		DS28E16_cmd_decrementCounter();
+		if (DS28E16_cmd_decrementCounter() != DS_TRUE)
+			return -EIO;
 		break;
 	case POWER_SUPPLY_PROP_AUTHENTIC:
 		if (val->intval == 1) {
