@@ -338,12 +338,12 @@ struct page_vma_mapped_walk;
 #define LRU_REFS_FLAGS		(LRU_REFS_MASK | BIT(PG_referenced))
 
 
-#ifdef CONFIG_LRU_GEN
-
 enum {
 	LRU_GEN_ANON,
 	LRU_GEN_FILE,
 };
+
+#ifdef CONFIG_LRU_GEN
 
 enum {
 	LRU_GEN_CORE,

@@ -358,7 +358,7 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
 
 static inline void page_migrate_lru_refs(struct page *new, const struct page *old)
 {
-	if (PageReferenced(old))
+	if (test_bit(PG_referenced, &old->flags))
 		SetPageReferenced(new);
 }
 
