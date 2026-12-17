@@ -5395,7 +5395,7 @@ static int fg_psy_get_property(struct power_supply *psy,
 		pval->intval = chip->dt.ffc_ki_coeff_med_hi_chg_thr_ma;
 		break;
 	default:
-		pr_debug("unsupported property %d\n", psp);
+		dev_dbg_ratelimited(fg->dev, "unsupported property %d\n", psp);
 		rc = -EINVAL;
 		break;
 	}
