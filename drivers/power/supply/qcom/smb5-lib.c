@@ -42,7 +42,6 @@
 
 bool off_charge_flag;
 static bool first_boot_flag;
-static int bypass_charging = 0;
 
 static void update_sw_icl_max(struct smb_charger *chg, int pst);
 static int smblib_get_prop_typec_mode(struct smb_charger *chg);
@@ -898,6 +897,7 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 	union power_supply_propval pval = {0,};
 	int rc = 0;
 	int termi = -220, batt_temp = 0;
+	bool temp_valid;
 
 	if (!chg->bms_psy)
 		return 0;
@@ -926,19 +926,21 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 		enable = false;
 	}
 
-	/*if temp > 450 or temp < 100 do not set fastcharge flag*/
 	rc = power_supply_get_property(chg->bms_psy,
 				POWER_SUPPLY_PROP_TEMP, &pval);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't get bms capacity:%d\n", rc);
-		goto set_term;
-	}
-	batt_temp = pval.intval;
-	if (enable && (pval.intval >= chg->chg_warm_threshold  ||
-			pval.intval <= chg->chg_cool_threshold)) {
-		smblib_dbg(chg, PR_MISC, "temp:%d is abort"
-				"do not setfastcharge mode\n", pval.intval);
+	temp_valid = !rc;
+	if (!temp_valid) {
+		smblib_err(chg, "Couldn't get bms temperature:%d\n", rc);
+		/* Keep the non-FFC voltage and current limits on read failure. */
 		enable = false;
+	} else {
+		batt_temp = pval.intval;
+		if (enable && (batt_temp >= chg->chg_warm_threshold ||
+			       batt_temp <= chg->chg_cool_threshold)) {
+			smblib_dbg(chg, PR_MISC, "temp:%d is abort"
+					"do not setfastcharge mode\n", batt_temp);
+			enable = false;
+		}
 	}
 
 	pval.intval = enable;
@@ -968,8 +970,8 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 set_term:
 	smb5_config_iterm(chg, termi, 50);
 
-	if (batt_temp < chg->chg_warm_threshold
-			&& batt_temp > chg->chg_cool_threshold) {
+	if (!temp_valid || (batt_temp < chg->chg_warm_threshold &&
+			    batt_temp > chg->chg_cool_threshold)) {
 		rc = vote(chg->fcc_votable, PD_VERIFED_VOTER,
 			!enable, PD_UNVERIFED_CURRENT);
 	}
@@ -2396,13 +2398,8 @@ int smblib_vbus_regulator_is_enabled(struct regulator_dev *rdev)
 int smblib_get_prop_input_suspend(struct smb_charger *chg,
 				  union power_supply_propval *val)
 {
-	if ((get_client_vote(chg->chg_disable_votable, BYPASS_VOTER) == 1)) {
-		val->intval = 1;
-	} else if (bypass_charging) {
-		val->intval = 2;
-	} else {
-		val->intval = 0;
-	}
+	val->intval = (get_client_vote(chg->chg_disable_votable,
+				       BYPASS_VOTER) == 1);
 
 	return 0;
 }
@@ -3183,23 +3180,10 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 		return rc;
 	}
 
-	if (val->intval == 1) {
-          	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 1, 0);
-          	bypass_charging = 0;
-      	} else if (val->intval == 2) {
-          	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
-          	bypass_charging = 1;
-      	} else {
-          	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
-          	bypass_charging = 0;
-      	}
-
- 	if (rc < 0) {
-  		smblib_err(chg, "Couldn't vote to %d input_suspend rc=%d\n",
-  			val->intval, rc);
-  		return rc;
-  	}
-
+	/* Suspend battery charging without changing thermal policy. */
+	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, !!val->intval, 0);
+	if (rc < 0)
+		return rc;
 	power_supply_changed(chg->batt_psy);
 	return rc;
 }
@@ -3508,7 +3492,7 @@ static int smblib_therm_charging(struct smb_charger *chg)
 	int rc;
 
 #ifdef CONFIG_D8G_SERVICE
-	if (skip_thermal || bypass_charging)
+	if (skip_thermal)
 		chg->system_temp_level = 0;
 #endif
 
@@ -3601,9 +3585,6 @@ static void smblib_thermal_setting_work(struct work_struct *work)
 	struct smb_charger *chg = container_of(work, struct smb_charger,
 			thermal_setting_work.work);
 
-	if (bypass_charging)
-		chg->pps_thermal_level = 0;
-
 	if (chg->pps_thermal_level > chg->system_temp_level) {
 		if (chg->pps_thermal_level - chg->system_temp_level >= 2)
 			chg->pps_thermal_level -= 2;
@@ -3662,9 +3643,6 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 
 	vote(chg->chg_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
 #endif
-
-	if (bypass_charging)
-		chg->system_temp_level = 0;
 
 	if (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE)
 		schedule_delayed_work(&chg->thermal_setting_work, 3 * HZ);
