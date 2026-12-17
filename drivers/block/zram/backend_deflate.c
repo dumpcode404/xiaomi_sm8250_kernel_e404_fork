@@ -159,7 +159,7 @@ static int deflate_decompress(struct zcomp_params *params,
 	inflate->avail_out = req->dst_len;
 
 	ret = zlib_inflate(inflate, Z_SYNC_FLUSH);
-	if (ret != Z_STREAM_END)
+	if (ret != Z_STREAM_END || inflate->total_out != req->dst_len)
 		return -EINVAL;
 
 	return 0;
