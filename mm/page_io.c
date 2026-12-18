@@ -250,9 +250,10 @@ bad_bmap:
 
 /*
  * Number of pages each kcompressd thread may have queued. 0 stops queueing
- * new pages, so kswapd compresses them itself. The default is the full FIFO.
+ * new pages, so kswapd compresses them itself. E404: default 0 until the
+ * async swap_writepage()/reclaim contract is fixed.
  */
-int vm_kcompressd __read_mostly = KCOMPRESS_FIFO_SIZE;
+int vm_kcompressd __read_mostly;
 
 struct kcompressd_stats {
 	spinlock_t lock;

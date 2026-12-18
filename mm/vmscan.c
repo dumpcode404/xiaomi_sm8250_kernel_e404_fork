@@ -183,16 +183,12 @@ struct scan_control {
 
 /*
  * From 0 .. 200.  Higher means more swappy.
- * E404: 60, the upstream mainline default. (Renoroi ships 80,
- * but tuned for its SLMK-based reclaim; this tree runs MGLRU
- * with Simple LMK off, so the mainline balance applies.) The old
- * experiment value of 200 made MGLRU evict anon pages far ahead
- * of file pages at any pressure, churning pages through zRAM
- * (LZ4 compress/decompress CPU) while the pressure read normal.
+ * E404: 200 compiled-in default with MGLRU off so anon reclaim
+ * is not bypassed by the file-first scan path.
  * Userspace can tune it via /proc/sys/vm/swappiness (0..200),
  * as upstream allows.
  */
-int vm_swappiness = 60;
+int vm_swappiness = 200;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
