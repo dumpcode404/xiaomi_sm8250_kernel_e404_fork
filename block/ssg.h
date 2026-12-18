@@ -3,15 +3,25 @@
 #define SSG_H
 
 #include <linux/blk-cgroup.h>
-#include <linux/elevator.h>
+
+enum ssg_request_type {
+	/*
+	   use READ, WRITE definition in include/linux/kernel.h
+	   READ = 0, WRITE = 1,
+	 */
+	BOOST = 2,
+
+	SSG_RQ_TYPES,
+
+	RQ_TYPE_UNKNOWN = SSG_RQ_TYPES
+};
 
 struct ssg_request_info {
 	pid_t tgid;
-	unsigned int data_size;
+
+	int rq_type;
 
 	struct blkcg_gq *blkg;
-
-	void *pio;
 };
 
 struct ssg_data {
@@ -20,20 +30,22 @@ struct ssg_data {
 	/*
 	 * requests are present on both sort_list and fifo_list
 	 */
-	struct rb_root sort_list[2];
-	struct list_head fifo_list[2];
+	struct rb_root sort_list[SSG_RQ_TYPES];
+	struct list_head fifo_list[SSG_RQ_TYPES];
 
 	/*
 	 * next in sort order. read, write or both are NULL
 	 */
-	struct request *next_rq[2];
+	struct request *next_rq[SSG_RQ_TYPES];
 	unsigned int starved_writes;	/* times reads have starved writes */
+	unsigned int starved_normal;	/* times boosts have starved normal reads or writes */
 
 	/*
 	 * settings that change how the i/o scheduler behaves
 	 */
-	int fifo_expire[2];
+	int fifo_expire[SSG_RQ_TYPES];
 	int max_write_starvation;
+	int max_normal_starvation;
 	int front_merges;
 
 	/*
@@ -51,14 +63,9 @@ struct ssg_data {
 	 * I/O context information for each request
 	 */
 	struct ssg_request_info *rq_info;
-
-	/*
-	 * Statistics
-	 */
-	void __percpu *stats;
+	unsigned int nr_rq_info;
 
 	spinlock_t lock;
-	spinlock_t zone_lock;
 	struct list_head dispatch;
 
 	/*
@@ -67,34 +74,15 @@ struct ssg_data {
 	void *wb_data;
 };
 
-/*
- * This kernel has no blkcg_css(). bio_blkcg(NULL) is its exact equivalent:
- * kthread_blkcg() when set, otherwise the current task's io cgroup css.
- * Must be called with rcu_read_lock() held.
- */
-static inline struct blkcg *ssg_current_blkcg(void)
-{
-	return bio_blkcg(NULL);
-}
-
-/* ssg-stat.c */
-extern int ssg_stat_init(struct ssg_data *ssg);
-extern void ssg_stat_exit(struct ssg_data *ssg);
-extern void ssg_stat_account_io_done(struct ssg_data *ssg,
-		struct request *rq, unsigned int data_size, u64 now);
-extern ssize_t ssg_stat_read_latency_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_stat_write_latency_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_stat_flush_latency_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_stat_discard_latency_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_stat_inflight_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_stat_rqs_info_show(struct elevator_queue *e, char *page);
-
 /* ssg-cgroup.c */
 #if IS_ENABLED(CONFIG_MQ_IOSCHED_SSG_CGROUP)
 struct ssg_blkcg {
 	struct blkcg_policy_data cpd; /* must be the first member */
 
 	int max_available_ratio;
+	bool boost_on;
+
+	spinlock_t lock;
 };
 
 struct ssg_blkg {
@@ -113,6 +101,7 @@ extern unsigned int ssg_blkcg_shallow_depth(struct request_queue *q);
 extern void ssg_blkcg_depth_updated(struct blk_mq_hw_ctx *hctx);
 extern void ssg_blkcg_inc_rq(struct blkcg_gq *blkg);
 extern void ssg_blkcg_dec_rq(struct blkcg_gq *blkg);
+extern bool ssg_blkcg_check_boost(struct blkcg_gq *blkg);
 #else
 static inline int ssg_blkcg_init(void)
 {
@@ -148,56 +137,11 @@ static inline void ssg_blkcg_inc_rq(struct blkcg_gq *blkg)
 static inline void ssg_blkcg_dec_rq(struct blkcg_gq *blkg)
 {
 }
-#endif
 
-/*
- * ssg-wb.c
- *
- * Not ported: the upstream write booster is a client of Samsung's out-of-tree
- * "blk-sec" layer (blk_sec_wb_ctrl() / blk_sec_wb_is_supported() /
- * blk_sec_common_wq), which does not exist in this tree, and this tree already
- * drives UFS WriteBooster from ufshcd devfreq clock scaling. The hook seam is
- * kept so the file can be dropped in later without touching ssg-iosched.c.
- */
-#if IS_ENABLED(CONFIG_MQ_IOSCHED_SSG_WB)
-extern void ssg_wb_ctrl(struct ssg_data *ssg);
-extern void ssg_wb_depth_updated(struct blk_mq_hw_ctx *hctx);
-extern void ssg_wb_init(struct ssg_data *ssg);
-extern void ssg_wb_exit(struct ssg_data *ssg);
-extern ssize_t ssg_wb_on_rqs_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_wb_on_rqs_store(struct elevator_queue *e, const char *page, size_t count);
-extern ssize_t ssg_wb_off_rqs_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_wb_off_rqs_store(struct elevator_queue *e, const char *page, size_t count);
-extern ssize_t ssg_wb_on_dirty_bytes_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_wb_on_dirty_bytes_store(struct elevator_queue *e, const char *page, size_t count);
-extern ssize_t ssg_wb_off_dirty_bytes_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_wb_off_dirty_bytes_store(struct elevator_queue *e, const char *page, size_t count);
-extern ssize_t ssg_wb_on_sync_write_bytes_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_wb_on_sync_write_bytes_store(struct elevator_queue *e, const char *page, size_t count);
-extern ssize_t ssg_wb_off_sync_write_bytes_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_wb_off_sync_write_bytes_store(struct elevator_queue *e, const char *page, size_t count);
-extern ssize_t ssg_wb_on_dirty_busy_written_bytes_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_wb_on_dirty_busy_written_bytes_store(struct elevator_queue *e, const char *page, size_t count);
-extern ssize_t ssg_wb_on_dirty_busy_msecs_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_wb_on_dirty_busy_msecs_store(struct elevator_queue *e, const char *page, size_t count);
-extern ssize_t ssg_wb_off_delay_msecs_show(struct elevator_queue *e, char *page);
-extern ssize_t ssg_wb_off_delay_msecs_store(struct elevator_queue *e, const char *page, size_t count);
-extern ssize_t ssg_wb_triggered_show(struct elevator_queue *e, char *page);
-#else
-static inline void ssg_wb_ctrl(struct ssg_data *ssg)
+static inline bool ssg_blkcg_check_boost(struct blkcg_gq *blkg)
 {
-}
-
-static inline void ssg_wb_depth_updated(struct blk_mq_hw_ctx *hctx)
-{
-}
-
-static inline void ssg_wb_init(struct ssg_data *ssg)
-{
-}
-
-static inline void ssg_wb_exit(struct ssg_data *ssg)
-{
+	return false;
 }
 #endif
-#endif // SSG_H
+
+#endif /* SSG_H */
