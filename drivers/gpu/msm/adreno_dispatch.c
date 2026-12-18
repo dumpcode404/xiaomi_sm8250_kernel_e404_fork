@@ -536,16 +536,16 @@ static int sendcmd(struct adreno_device *adreno_dev,
 		return -EBUSY;
 	}
 
-	dispatcher->inflight++;
-	dispatch_q->inflight++;
+	atomic_inc(&dispatcher->inflight);
+	atomic_inc(&dispatch_q->inflight);
 
-	if (dispatcher->inflight == 1 &&
-			!test_bit(ADRENO_DISPATCHER_POWER, &dispatcher->priv)) {
+	if (atomic_read(&dispatcher->inflight) == 1 &&
+	    !test_bit(ADRENO_DISPATCHER_POWER, &dispatcher->priv)) {
 		/* Time to make the donuts.  Turn on the GPU */
 		ret = kgsl_active_count_get(device);
 		if (ret) {
-			dispatcher->inflight--;
-			dispatch_q->inflight--;
+			atomic_dec(&dispatcher->inflight);
+			atomic_dec(&dispatch_q->inflight);
 			mutex_unlock(&device->mutex);
 			return ret;
 		}
@@ -568,7 +568,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	 * fault registers.  If it failed then turn off the GPU. Sad face.
 	 */
 
-	if (dispatcher->inflight == 1) {
+	if (atomic_read(&dispatcher->inflight) == 1) {
 		if (ret == 0) {
 
 			/* Stop fault timer before reading fault registers */
@@ -600,8 +600,8 @@ static int sendcmd(struct adreno_device *adreno_dev,
 
 
 	if (ret) {
-		dispatcher->inflight--;
-		dispatch_q->inflight--;
+		atomic_dec(&dispatcher->inflight);
+		atomic_dec(&dispatch_q->inflight);
 
 		mutex_unlock(&device->mutex);
 
@@ -628,7 +628,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	 * it here avoids the possibilty of some race conditions with preempt
 	 */
 
-	if (dispatch_q->inflight == 1)
+	if (atomic_read(&dispatch_q->inflight) == 1)
 		dispatch_q->expires = jiffies +
 			msecs_to_jiffies(adreno_drawobj_timeout);
 
@@ -765,7 +765,7 @@ static int dispatcher_context_sendcmds(struct adreno_device *adreno_dev,
 	if (drawctxt->base.flags & KGSL_CONTEXT_SPARSE)
 		return _process_drawqueue_sparse(drawctxt);
 
-	if (dispatch_q->inflight >= inflight) {
+	if (atomic_read(&dispatch_q->inflight) >= inflight) {
 		struct kgsl_drawobj *retired[ADRENO_CONTEXT_DRAWQUEUE_SIZE];
 		unsigned int nretired = 0, k;
 
@@ -787,7 +787,7 @@ static int dispatcher_context_sendcmds(struct adreno_device *adreno_dev,
 	 * Each context can send a specific number of drawobjs per cycle
 	 */
 	while ((count < _context_drawobj_burst) &&
-		(dispatch_q->inflight < inflight)) {
+		(atomic_read(&dispatch_q->inflight) < inflight)) {
 		struct kgsl_drawobj *drawobj;
 		struct kgsl_drawobj_cmd *cmdobj;
 		struct kgsl_drawobj *retired_holder[ADRENO_CONTEXT_DRAWQUEUE_SIZE];
@@ -1492,7 +1492,7 @@ int adreno_dispatcher_queue_cmds(struct kgsl_device_private *dev_priv,
 	 * queue will try to schedule new commands anyway.
 	 */
 
-	if (dispatch_q->inflight < _context_drawobj_burst)
+	if (atomic_read(&dispatch_q->inflight) < _context_drawobj_burst)
 		adreno_dispatcher_issuecmds(adreno_dev);
 done:
 	if (test_and_clear_bit(ADRENO_CONTEXT_FAULT, &context->priv))
@@ -1908,7 +1908,8 @@ static void recover_dispatch_q(struct kgsl_device *device,
 	int i;
 
 	/* Allocate memory to store the inflight commands */
-	replay = kcalloc(dispatch_q->inflight, sizeof(*replay), GFP_KERNEL);
+	replay = kcalloc(atomic_read(&dispatch_q->inflight), sizeof(*replay),
+			 GFP_KERNEL);
 
 	if (replay == NULL) {
 		unsigned int ptr = dispatch_q->head;
@@ -1948,7 +1949,7 @@ static void recover_dispatch_q(struct kgsl_device *device,
 		process_cmdobj_fault(device, replay,
 					count, base, fault);
 replay:
-	dispatch_q->inflight = 0;
+	atomic_set(&dispatch_q->inflight, 0);
 	dispatch_q->head = dispatch_q->tail = 0;
 	/* Remove any pending cmdobj's that have been invalidated */
 	remove_invalidated_cmdobjs(device, replay, count);
@@ -2156,7 +2157,7 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 	}
 
 	/* Reset the dispatcher queue */
-	dispatcher->inflight = 0;
+	atomic_set(&dispatcher->inflight, 0);
 
 	/* Reset the GPU and make sure halt is not set during recovery */
 	halt = adreno_gpu_halt(adreno_dev);
@@ -2290,8 +2291,8 @@ static int adreno_dispatch_retire_drawqueue(struct adreno_device *adreno_dev,
 
 		retire_cmdobj(adreno_dev, cmdobj);
 
-		dispatcher->inflight--;
-		drawqueue->inflight--;
+		atomic_dec(&dispatcher->inflight);
+		atomic_dec(&drawqueue->inflight);
 
 		drawqueue->cmd_q[drawqueue->head] = NULL;
 
@@ -2439,7 +2440,7 @@ static void adreno_dispatcher_work(struct kthread_work *work)
 
 		count += adreno_dispatch_process_drawqueue(adreno_dev,
 			drawqueue);
-		if (dispatcher->inflight == 0)
+		if (atomic_read(&dispatcher->inflight) == 0)
 			break;
 	}
 
@@ -2463,7 +2464,7 @@ static void adreno_dispatcher_work(struct kthread_work *work)
 	 * If there are commands pending, update the timers, otherwise release
 	 * the power state to prepare for power down
 	 */
-	if (dispatcher->inflight > 0)
+	if (atomic_read(&dispatcher->inflight) > 0)
 		_dispatcher_update_timers(adreno_dev);
 	else
 		_dispatcher_power_down(adreno_dev);
@@ -2528,7 +2529,7 @@ static void adreno_dispatcher_fault_timer(struct timer_list *t)
 	if (!fault_detect_read_compare(adreno_dev)) {
 		adreno_set_gpu_fault(adreno_dev, ADRENO_SOFT_FAULT);
 		adreno_dispatcher_schedule(KGSL_DEVICE(adreno_dev));
-	} else if (dispatcher->inflight > 0) {
+	} else if (atomic_read(&dispatcher->inflight) > 0) {
 		mod_timer(&dispatcher->fault_timer,
 			jiffies + msecs_to_jiffies(_fault_timer_interval));
 	}
