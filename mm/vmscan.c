@@ -184,9 +184,8 @@ struct scan_control {
 /*
  * From 0 .. 200.  Higher means more swappy.
  * E404: 200 compiled-in default with MGLRU off so anon reclaim
- * is not bypassed by the file-first scan path.
- * Userspace can tune it via /proc/sys/vm/swappiness (0..200),
- * as upstream allows.
+ * is not bypassed by the file-first scan path. The sysctl is
+ * read-only; userspace cannot change it.
  */
 int vm_swappiness = 200;
 /*
