@@ -6858,7 +6858,8 @@ static bool pgdat_watermark_boosted(pg_data_t *pgdat, int classzone_idx)
  * Returns true if there is an eligible zone balanced for the request order
  * and classzone_idx
  */
-static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
+static bool pgdat_watermark_ok(pg_data_t *pgdat, int order, int classzone_idx,
+			       enum zone_watermarks wmark)
 {
 	int i;
 	unsigned long mark = -1;
@@ -6877,7 +6878,7 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
 		if (!managed_zone(zone))
 			continue;
 
-		mark = high_wmark_pages(zone);
+		mark = wmark_pages(zone, wmark);
 
 		/*
 		 * In defrag_mode, watermarks must be met in whole
@@ -6924,6 +6925,11 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
 		return true;
 
 	return false;
+}
+
+static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
+{
+	return pgdat_watermark_ok(pgdat, order, classzone_idx, WMARK_HIGH);
 }
 
 /* Clear pgdat state for congested, dirty or under writeback. */
@@ -7171,9 +7177,8 @@ restart:
 		__fs_reclaim_release();
 		ret = try_to_freeze();
 		__fs_reclaim_acquire();
-		if (ret || kthread_should_stop() ||
-		    !atomic_long_read(&kswapd_waiters))
-			break;
+		if (ret || kthread_should_stop())
+			goto out;
 
 		/*
 		 * Raise priority if scanning rate is too low or there was no
@@ -7189,6 +7194,16 @@ restart:
 		 */
 		if (nr_boost_reclaim && !nr_reclaimed)
 			break;
+
+		/*
+		 * A short-lived allocation can drop the last waiter before
+		 * reserves recover. Restarting at DEF_PRIORITY after an empty
+		 * scan also turns shallow scans into repeated reclaim failures.
+		 * Only cut a productive pass short once the low mark is met.
+		 */
+		if (nr_reclaimed && !atomic_long_read(&kswapd_waiters) &&
+		    pgdat_watermark_ok(pgdat, sc.order, classzone_idx, WMARK_LOW))
+			goto out;
 
 		if (raise_priority || !nr_reclaimed)
 			sc.priority--;
