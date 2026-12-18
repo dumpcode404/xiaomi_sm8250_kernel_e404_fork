@@ -8383,34 +8383,59 @@ struct uclamp_param {
 	u64  cpu_shares;
 };
 
+static struct uclamp_param uclamp_assist_tgts[] = {
+	{"top-app",				"0", "max", 1, 20480},
+	{"rt",					"0", "max", 0, 12288},
+	{"nnapi-hal",			"0", "max", 0, 10240},
+	{"foreground",			"0", "90",  0, 12288},
+	{"display",				"0", "max", 1, 16384},
+	{"audio-app",			"0", "max", 1,  8192},
+	{"camera-daemon",		"0", "max", 0, 10240},
+	{"system",				"0", "max", 0, 10240},
+	{"dex2oat",				"0", "20",  0, 	 512},
+	{"background",			"0", "30",  0,  1024},
+	{"system-background",	"0", "50",  0,  1024},
+};
+
 #ifdef CONFIG_FAIR_GROUP_SCHED
 static int cpu_shares_write_u64(struct cgroup_subsys_state *css,
 				struct cftype *cftype, u64 shareval);
+
+/*
+ * Userspace (task_profiles.json / init) writes cpu.shares for these groups
+ * after boot and overrides the weights applied by uclamp_set().  Keep the
+ * table authoritative: any write to a uclamp_assist group's shares is
+ * replaced by the configured value.  uclamp.min/max/latency_sensitive stay
+ * writable, only the CPU weight is pinned.
+ */
+static bool uclamp_assist_shares(struct cgroup_subsys_state *css,
+				 u64 *shareval)
+{
+	int i;
+
+	if (!css->cgroup->kn)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(uclamp_assist_tgts); i++) {
+		if (!strcmp(css->cgroup->kn->name, uclamp_assist_tgts[i].name)) {
+			*shareval = uclamp_assist_tgts[i].cpu_shares;
+			return true;
+		}
+	}
+
+	return false;
+}
 #endif
 
 static void uclamp_set(struct cgroup_subsys_state *css)
 {
 	int i;
 
-	static struct uclamp_param tgts[] = {
-		{"top-app",				"0", "max", 1, 20480},
-		{"rt",					"0", "max", 0, 12288},
-		{"nnapi-hal",			"0", "max", 0, 10240},
-		{"foreground",			"0", "90",  0, 12288},
-		{"display",				"0", "max", 1, 16384},
-		{"audio-app",			"0", "max", 1,  8192},
-		{"camera-daemon",		"0", "max", 0, 10240},
-		{"system",				"0", "max", 0, 10240},
-		{"dex2oat",				"0", "20",  0, 	 512},
-		{"background",			"0", "30",  0,  1024},
-		{"system-background",	"0", "50",  0,  1024},
-	};
-
         if(!css->cgroup->kn)
                 return;
 
-	for (i = 0; i < ARRAY_SIZE(tgts); i++) {
-		struct uclamp_param tgt = tgts[i];
+	for (i = 0; i < ARRAY_SIZE(uclamp_assist_tgts); i++) {
+		struct uclamp_param tgt = uclamp_assist_tgts[i];
 
 		if (!strcmp(css->cgroup->kn->name, tgt.name)) {
 			cpu_uclamp_write_wrapper(css, tgt.uclamp_min,
@@ -8445,6 +8470,12 @@ static void uclamp_set(struct cgroup_subsys_state *css)
 static int cpu_shares_write_u64(struct cgroup_subsys_state *css,
 				struct cftype *cftype, u64 shareval)
 {
+#ifdef CONFIG_UCLAMP_ASSIST
+	u64 locked_shares;
+
+	if (uclamp_assist_shares(css, &locked_shares))
+		shareval = locked_shares;
+#endif
 	if (shareval > scale_load_down(ULONG_MAX))
 		shareval = MAX_SHARES;
 	return sched_group_set_shares(css_tg(css), scale_load(shareval));
