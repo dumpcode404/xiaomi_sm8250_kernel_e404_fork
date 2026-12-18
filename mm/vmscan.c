@@ -183,11 +183,11 @@ struct scan_control {
 
 /*
  * From 0 .. 200.  Higher means more swappy.
- * E404: 200 compiled-in default with MGLRU off so anon reclaim
- * is not bypassed by the file-first scan path. The sysctl is
- * read-only; userspace cannot change it.
+ * E404: 80 compiled-in default with MGLRU off to keep anon and
+ * file reclaim balanced. The sysctl is read-only; userspace
+ * cannot change it.
  */
-int vm_swappiness = 200;
+int vm_swappiness = 80;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
