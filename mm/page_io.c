@@ -255,6 +255,7 @@ bad_bmap:
  */
 int vm_kcompressd __read_mostly;
 
+#ifdef CONFIG_KCOMPRESSD_STATS
 struct kcompressd_stats {
 	spinlock_t lock;
 	unsigned long queued;
@@ -276,7 +277,6 @@ static int __init kcompressd_stats_init(void)
 }
 early_initcall(kcompressd_stats_init);
 
-#ifdef CONFIG_PROC_FS
 static int kcompressd_show(struct seq_file *m, void *v)
 {
 	int nid;
@@ -319,18 +319,52 @@ static int kcompressd_show(struct seq_file *m, void *v)
 
 static int __init kcompressd_proc_init(void)
 {
-	if (IS_ENABLED(CONFIG_ZRAM))
-		proc_create_single("kcompressd", 0400, NULL, kcompressd_show);
+	proc_create_single("kcompressd", 0400, NULL, kcompressd_show);
 	return 0;
 }
 late_initcall(kcompressd_proc_init);
+
+static inline void kcompressd_account_store(pg_data_t *pgdat, int hid,
+					    bool queued, bool assisted)
+{
+	struct kcompressd_stats *stats = &kcompressd_stats[pgdat->node_id];
+	unsigned long flags;
+
+	spin_lock_irqsave(&stats->lock, flags);
+	if (queued) {
+		unsigned int depth;
+
+		depth = kfifo_len(&pgdat->kcompress_fifo[hid]) /
+			sizeof(struct page *);
+		stats->queued++;
+		stats->peak = max(stats->peak, depth);
+	} else {
+		stats->fallback++;
+	}
+	if (assisted)
+		stats->assisted++;
+	spin_unlock_irqrestore(&stats->lock, flags);
+}
+
+static inline void kcompressd_account_worker(pg_data_t *pgdat)
+{
+	struct kcompressd_stats *stats = &kcompressd_stats[pgdat->node_id];
+	unsigned long flags;
+
+	spin_lock_irqsave(&stats->lock, flags);
+	stats->worker++;
+	spin_unlock_irqrestore(&stats->lock, flags);
+}
+#else
+static inline void kcompressd_account_store(pg_data_t *pgdat, int hid,
+					    bool queued, bool assisted) { }
+static inline void kcompressd_account_worker(pg_data_t *pgdat) { }
 #endif
 
 static bool swap_sched_async_compress(struct page *page)
 {
 	struct swap_info_struct *sis;
 	pg_data_t *pgdat = page_pgdat(page);
-	struct kcompressd_stats *stats = &kcompressd_stats[pgdat->node_id];
 	static atomic_t rr_cursor = ATOMIC_INIT(0);
 	unsigned int start_hid, i, limit;
 	unsigned long flags;
@@ -368,16 +402,8 @@ static bool swap_sched_async_compress(struct page *page)
 		    kfifo_avail(&pgdat->kcompress_fifo[hid]) >= sizeof(page))
 			queued = kfifo_in(&pgdat->kcompress_fifo[hid], &page,
 					  sizeof(page));
-		if (queued) {
-			unsigned int depth;
-
-			depth = kfifo_len(&pgdat->kcompress_fifo[hid]) /
-				sizeof(struct page *);
-			spin_lock(&stats->lock);
-			stats->queued++;
-			stats->peak = max(stats->peak, depth);
-			spin_unlock(&stats->lock);
-		}
+		if (queued)
+			kcompressd_account_store(pgdat, hid, true, false);
 		spin_unlock_irqrestore(&pgdat->kcompress_fifo_lock[hid], flags);
 		if (queued) {
 			wake_up_interruptible(&pgdat->kcompressd_wait[hid]);
@@ -385,9 +411,7 @@ static bool swap_sched_async_compress(struct page *page)
 		}
 	}
 
-	spin_lock(&stats->lock);
-	stats->fallback++;
-	spin_unlock(&stats->lock);
+	kcompressd_account_store(pgdat, 0, false, false);
 	return false;
 }
 
@@ -427,7 +451,6 @@ static int kcompressd(void *p)
 {
 	struct kcompressd_data *kcd = (struct kcompressd_data *)p;
 	pg_data_t *pgdat = kcd->pgdat;
-	struct kcompressd_stats *stats = &kcompressd_stats[pgdat->node_id];
 	int hid = kcd->hid;
 	struct page *page;
 	struct writeback_control wbc = {
@@ -456,9 +479,7 @@ static int kcompressd(void *p)
 				      &page, sizeof(page))) {
 				__swap_writepage(page, &wbc,
 						 end_swap_bio_write);
-				spin_lock(&stats->lock);
-				stats->worker++;
-				spin_unlock(&stats->lock);
+				kcompressd_account_worker(pgdat);
 				cond_resched();
 			}
 		}
@@ -478,7 +499,6 @@ static int kcompressd(void *p)
  */
 static void kcompressd_drain_queue(pg_data_t *pgdat, int hid)
 {
-	struct kcompressd_stats *stats = &kcompressd_stats[pgdat->node_id];
 	struct page *page;
 	struct writeback_control wbc = {
 		.sync_mode = WB_SYNC_NONE,
@@ -496,9 +516,7 @@ static void kcompressd_drain_queue(pg_data_t *pgdat, int hid)
 				&page, sizeof(page)))
 			break;
 		__swap_writepage(page, &wbc, end_swap_bio_write);
-		spin_lock(&stats->lock);
-		stats->worker++;
-		spin_unlock(&stats->lock);
+		kcompressd_account_worker(pgdat);
 		cond_resched();
 	}
 }
