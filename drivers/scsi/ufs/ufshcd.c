@@ -4057,10 +4057,10 @@ static int ufshcd_wait_for_dev_cmd(struct ufs_hba *hba,
 			__func__, lrbp->task_tag);
 		if (!ufshcd_clear_cmd(hba, lrbp->task_tag)) {
 			/* The IRQ may already have accounted for this command. */
-			spin_lock_irqsave(hba->host->host_lock, flags);
+			ufs_spin_lock_irqsave(hba->host->host_lock, flags);
 			if (test_bit(lrbp->task_tag, &hba->outstanding_reqs))
 				__ufshcd_transfer_req_compl(hba, BIT(lrbp->task_tag));
-			spin_unlock_irqrestore(hba->host->host_lock, flags);
+			ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
 			err = -EAGAIN;
 		}
 	}
@@ -4164,13 +4164,13 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 	ufshcd_add_query_upiu_trace(hba, tag, "query_send");
 	/* Make sure descriptors are ready before ringing the doorbell */
 	wmb();
-	spin_lock_irqsave(hba->host->host_lock, flags);
+	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
 	hba->dev_cmd.complete = &wait;
 	ufshcd_vops_setup_xfer_req(hba, tag, (lrbp->cmd ? true : false));
 	err = ufshcd_send_command(hba, tag);
 	if (err)
 		hba->dev_cmd.complete = NULL;
-	spin_unlock_irqrestore(hba->host->host_lock, flags);
+	ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
 	if (err) {
 		dev_err(hba->dev, "%s: failed sending command, %d\n",
 							__func__, err);
@@ -4183,7 +4183,7 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 
 out_put_tag:
 	if (err == -ETIMEDOUT) {
-		spin_lock_irqsave(hba->host->host_lock, flags);
+		ufs_spin_lock_irqsave(hba->host->host_lock, flags);
 		if (test_bit(tag, &hba->outstanding_reqs)) {
 			/* Leave the slot to the completion or reset path. */
 			WRITE_ONCE(hba->dev_cmd.stalled, BIT(tag));
@@ -4197,10 +4197,10 @@ out_put_tag:
 				hba->ufshcd_state = UFSHCD_STATE_EH_SCHEDULED;
 				queue_work(hba->recovery_wq, &hba->eh_work);
 			}
-			spin_unlock_irqrestore(hba->host->host_lock, flags);
+			ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
 			goto out_unlock;
 		}
-		spin_unlock_irqrestore(hba->host->host_lock, flags);
+		ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
 	}
 	ufshcd_put_dev_cmd_tag(hba, tag);
 	wake_up(&hba->dev_cmd.tag_wq);
@@ -6642,10 +6642,6 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 	hba->outstanding_reqs &= ~completed_reqs;
 	if (unlikely(hba->dev_cmd.stalled & completed_reqs)) {
 		ufshcd_put_dev_cmd_tag(hba, __ffs(hba->dev_cmd.stalled));
-		/*
-		 * Publish the tag release before ufshcd_exec_dev_cmd() can
-		 * reuse the descriptor without taking host_lock first.
-		 */
 		smp_store_release(&hba->dev_cmd.stalled, 0);
 	}
 
