@@ -53,6 +53,28 @@ static inline bool ssg_discard_mergable(struct request *req)
 	return false;
 }
 
+static int ssg_grow_rq_info(struct ssg_data *ssg, unsigned int nr_requests)
+{
+	struct ssg_request_info *rq_info;
+	int i;
+
+	if (nr_requests <= ssg->nr_rq_info)
+		return 0;
+
+	rq_info = kcalloc(nr_requests, sizeof(*rq_info), GFP_KERNEL);
+	if (!rq_info)
+		return -ENOMEM;
+
+	for (i = 0; i < nr_requests; i++)
+		rq_info[i].tgid = -1;
+
+	/* The queue is either being initialized or frozen and drained. */
+	kfree(ssg->rq_info);
+	ssg->rq_info = rq_info;
+	ssg->nr_rq_info = nr_requests;
+	return 0;
+}
+
 static inline struct rb_root *ssg_rb_root(struct ssg_data *ssg, struct request *rq)
 {
 	return &ssg->sort_list[rq_data_dir(rq)];
@@ -100,7 +122,7 @@ static inline struct ssg_request_info *ssg_rq_info(struct ssg_data *ssg,
 	if (unlikely(rq->internal_tag < 0))
 		return NULL;
 
-	if (unlikely(rq->internal_tag >= rq->q->nr_requests))
+	if (unlikely(rq->internal_tag >= ssg->nr_rq_info))
 		return NULL;
 
 	return &ssg->rq_info[rq->internal_tag];
@@ -411,6 +433,11 @@ static void ssg_set_shallow_depth(struct ssg_data *ssg, struct blk_mq_tags *tags
 		max_t(unsigned int, ssg->max_tgroup_rqs / map_nr, 1);
 }
 
+static int ssg_prepare_depth(struct blk_mq_hw_ctx *hctx, unsigned int nr)
+{
+	return ssg_grow_rq_info(hctx->queue->elevator->elevator_data, nr);
+}
+
 static void ssg_depth_updated(struct blk_mq_hw_ctx *hctx)
 {
 	struct request_queue *q = hctx->queue;
@@ -419,12 +446,6 @@ static void ssg_depth_updated(struct blk_mq_hw_ctx *hctx)
 	unsigned int depth = tags->bitmap_tags.sb.depth;
 
 	ssg->congestion_threshold_rqs = depth * congestion_threshold / 100U;
-
-	kfree(ssg->rq_info);
-	ssg->rq_info = kmalloc_array(depth, sizeof(struct ssg_request_info),
-			GFP_KERNEL | __GFP_ZERO);
-	if (ZERO_OR_NULL_PTR(ssg->rq_info))
-		ssg->rq_info = NULL;
 
 	ssg_set_shallow_depth(ssg, tags);
 	sbitmap_queue_min_shallow_depth(&tags->bitmap_tags,
@@ -550,11 +571,9 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
 	atomic_set(&ssg->async_write_rqs, 0);
 	ssg->congestion_threshold_rqs =
 		q->nr_requests * congestion_threshold / 100U;
-	ssg->rq_info = kmalloc_array(q->nr_requests,
-			sizeof(struct ssg_request_info),
-			GFP_KERNEL | __GFP_ZERO);
-	if (ZERO_OR_NULL_PTR(ssg->rq_info))
-		ssg->rq_info = NULL;
+	ret = ssg_grow_rq_info(ssg, q->nr_requests);
+	if (ret)
+		goto free_ssg;
 
 	spin_lock_init(&ssg->lock);
 	spin_lock_init(&ssg->zone_lock);
@@ -864,6 +883,7 @@ static struct elevator_type ssg_iosched = {
 		.request_merged = ssg_request_merged,
 		.has_work = ssg_has_work,
 		.limit_depth = ssg_limit_depth,
+		.prepare_depth = ssg_prepare_depth,
 		.depth_updated = ssg_depth_updated,
 		.init_hctx = ssg_init_hctx,
 		.init_sched = ssg_init_queue,
