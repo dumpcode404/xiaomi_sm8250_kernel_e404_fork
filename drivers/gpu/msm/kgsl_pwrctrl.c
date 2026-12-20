@@ -558,7 +558,6 @@ unsigned int kgsl_pwrctrl_adjust_pwrlevel(struct kgsl_device *device,
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
-	spin_lock(&pwr->constraint_lock);
 	/* If a pwr constraint is expired, remove it */
 	if ((pwr->constraint.type != KGSL_CONSTRAINT_NONE) &&
 		(time_after(jiffies, pwr->constraint.expires))) {
@@ -571,10 +570,7 @@ unsigned int kgsl_pwrctrl_adjust_pwrlevel(struct kgsl_device *device,
 	 * Adjust the power level if required by thermal, max/min,
 	 * constraints, etc
 	 */
-	new_level = _adjust_pwrlevel(pwr, new_level, &pwr->constraint);
-	spin_unlock(&pwr->constraint_lock);
-
-	return new_level;
+	return _adjust_pwrlevel(pwr, new_level, &pwr->constraint);
 }
 
 /**
@@ -690,21 +686,6 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_pwrlevel_change);
 
-void kgsl_pwrctrl_clear_constraint(struct kgsl_device *device, uint32_t id)
-{
-	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
-
-	spin_lock(&pwr->constraint_lock);
-	if (pwr->constraint.type != KGSL_CONSTRAINT_NONE &&
-	    pwr->constraint.owner_id == id) {
-		trace_kgsl_constraint(device, pwr->constraint.type,
-				      pwr->active_pwrlevel, 0);
-		pwr->constraint.type = KGSL_CONSTRAINT_NONE;
-	}
-	spin_unlock(&pwr->constraint_lock);
-}
-EXPORT_SYMBOL(kgsl_pwrctrl_clear_constraint);
-
 /**
  * kgsl_pwrctrl_set_constraint() - Validate and change enforced constraint
  * @device: Pointer to the kgsl_device struct
@@ -719,41 +700,33 @@ EXPORT_SYMBOL(kgsl_pwrctrl_clear_constraint);
 void kgsl_pwrctrl_set_constraint(struct kgsl_device *device,
 			struct kgsl_pwr_constraint *pwrc, uint32_t id)
 {
-	struct kgsl_pwr_constraint *old;
-	struct kgsl_pwrctrl *pwr;
-	unsigned int level, old_level;
-	unsigned long now;
-	bool renew = false;
+	unsigned int constraint;
+	struct kgsl_pwr_constraint *pwrc_old;
 
-	if (!device || !pwrc)
+	if (device == NULL || pwrc == NULL)
 		return;
+	constraint = _adjust_pwrlevel(&device->pwrctrl,
+				device->pwrctrl.active_pwrlevel, pwrc);
+	pwrc_old = &device->pwrctrl.constraint;
 
-	pwr = &device->pwrctrl;
-	old = &pwr->constraint;
-	level = _adjust_pwrlevel(pwr, pwr->active_pwrlevel, pwrc);
-	spin_lock(&pwr->constraint_lock);
-	now = jiffies;
-	if (old->type != KGSL_CONSTRAINT_NONE &&
-	    !time_after(now, old->expires)) {
-		/* Limits can change or collapse MIN and MAX to one level. */
-		old_level = _adjust_pwrlevel(pwr, pwr->active_pwrlevel, old);
-		renew = old->type == pwrc->type &&
-			old->sub_type == pwrc->sub_type;
-		if (level > old_level || (level == old_level && !renew &&
-					  old->sub_type == KGSL_CONSTRAINT_PWR_MAX)) {
-			spin_unlock(&pwr->constraint_lock);
-			return;
-		}
+	/*
+	 * If a constraint is already set, set a new constraint only
+	 * if it is faster.  If the requested constraint is the same
+	 * as the current one, update ownership and timestamp.
+	 */
+	if ((pwrc_old->type == KGSL_CONSTRAINT_NONE) ||
+		(constraint < pwrc_old->hint.pwrlevel.level)) {
+		pwrc_old->type = pwrc->type;
+		pwrc_old->sub_type = pwrc->sub_type;
+		pwrc_old->hint.pwrlevel.level = constraint;
+		pwrc_old->owner_id = id;
+		pwrc_old->expires = jiffies + device->pwrctrl.interval_timeout;
+		kgsl_pwrctrl_pwrlevel_change(device, constraint);
+	} else if ((pwrc_old->type == pwrc->type) &&
+		(pwrc_old->hint.pwrlevel.level == constraint)) {
+		pwrc_old->owner_id = id;
+		pwrc_old->expires = jiffies + device->pwrctrl.interval_timeout;
 	}
-
-	old->type = pwrc->type;
-	old->sub_type = pwrc->sub_type;
-	old->owner_id = id;
-	old->expires = now + pwr->interval_timeout;
-	spin_unlock(&pwr->constraint_lock);
-
-	if (!renew || level != pwr->active_pwrlevel)
-		kgsl_pwrctrl_pwrlevel_change(device, level);
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_set_constraint);
 
@@ -2169,7 +2142,6 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	struct device_node *gpubw_dev_node = NULL;
 	struct platform_device *p2dev;
 
-	spin_lock_init(&pwr->constraint_lock);
 	bus_scale_table = kgsl_get_bus_scale_table(device);
 	if (bus_scale_table == NULL)
 		return -EINVAL;
