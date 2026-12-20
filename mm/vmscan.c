@@ -187,7 +187,7 @@ struct scan_control {
  * file reclaim balanced. The sysctl is read-only; userspace
  * cannot change it.
  */
-int vm_swappiness = 60;
+int vm_swappiness = 80;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
