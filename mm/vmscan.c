@@ -102,8 +102,8 @@ struct scan_control {
 	int *proactive_swappiness;
 #endif
 
-	/* e.g. boosted watermark reclaim leaves slabs alone */
-	unsigned int may_shrinkslab:1;
+	/* Only critical allocations bypass slab reclaim. */
+	unsigned int skip_slab:1;
 
 	/*
 	 * Cgroups are not reclaimed below their configured memory.low,
@@ -183,16 +183,11 @@ struct scan_control {
 
 /*
  * From 0 .. 200.  Higher means more swappy.
- * E404: 60, the upstream mainline default. (Renoroi ships 80,
- * but tuned for its SLMK-based reclaim; this tree runs MGLRU
- * with Simple LMK off, so the mainline balance applies.) The old
- * experiment value of 200 made MGLRU evict anon pages far ahead
- * of file pages at any pressure, churning pages through zRAM
- * (LZ4 compress/decompress CPU) while the pressure read normal.
- * Userspace can tune it via /proc/sys/vm/swappiness (0..200),
- * as upstream allows.
+ * E404: 80 compiled-in default with MGLRU off to keep anon and
+ * file reclaim balanced. The sysctl is read-only; userspace
+ * cannot change it.
  */
-int vm_swappiness = 60;
+int vm_swappiness = 80;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
@@ -723,9 +718,6 @@ static unsigned long shrink_slab(gfp_t gfp_mask, int nid,
 {
 	unsigned long ret, freed = 0;
 	struct shrinker *shrinker;
-
-	if (task_is_critical())
-		return 0;
 
 	/*
 	 * The root memcg might be allocated even though memcg is disabled
@@ -6164,8 +6156,9 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 			shrink_node_memcg(pgdat, memcg, sc, &lru_pages);
 			node_lru_pages += lru_pages;
 
-			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
-					sc->priority);
+			if (!sc->skip_slab)
+				shrink_slab(sc->gfp_mask, pgdat->node_id,
+					    memcg, sc->priority);
 
 			/* Record the group's reclaim efficiency */
 			if (!sc->proactive)
@@ -6632,7 +6625,7 @@ static bool throttle_direct_reclaim(gfp_t gfp_mask, struct zonelist *zonelist,
 		goto out;
 
 	if (task_is_critical())
-		goto out;
+		goto check_pending;
 
 	/* Account for the throttling */
 	count_vm_event(PGSCAN_DIRECT_THROTTLE);
@@ -6680,7 +6673,7 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 		.may_writepage = !laptop_mode,
 		.may_unmap = 1,
 		.may_swap = 1,
-		.may_shrinkslab = 1,
+		.skip_slab = task_is_critical(),
 	};
 
 	/*
@@ -6725,7 +6718,6 @@ unsigned long mem_cgroup_shrink_node(struct mem_cgroup *memcg,
 		.may_unmap = 1,
 		.reclaim_idx = MAX_NR_ZONES - 1,
 		.may_swap = !noswap,
-		.may_shrinkslab = 1,
 	};
 	unsigned long lru_pages;
 	struct reclaim_state reclaim_state = {};
@@ -6780,7 +6772,6 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 		.may_swap = !!(reclaim_options & MEMCG_RECLAIM_MAY_SWAP),
 		.proactive = !!(reclaim_options & MEMCG_RECLAIM_PROACTIVE),
 		.proactive_swappiness = swappiness,
-		.may_shrinkslab = 1,
 	};
 
 	/*
@@ -6867,7 +6858,8 @@ static bool pgdat_watermark_boosted(pg_data_t *pgdat, int classzone_idx)
  * Returns true if there is an eligible zone balanced for the request order
  * and classzone_idx
  */
-static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
+static bool pgdat_watermark_ok(pg_data_t *pgdat, int order, int classzone_idx,
+			       enum zone_watermarks wmark)
 {
 	int i;
 	unsigned long mark = -1;
@@ -6886,7 +6878,7 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
 		if (!managed_zone(zone))
 			continue;
 
-		mark = high_wmark_pages(zone);
+		mark = wmark_pages(zone, wmark);
 
 		/*
 		 * In defrag_mode, watermarks must be met in whole
@@ -6933,6 +6925,11 @@ static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
 		return true;
 
 	return false;
+}
+
+static bool pgdat_balanced(pg_data_t *pgdat, int order, int classzone_idx)
+{
+	return pgdat_watermark_ok(pgdat, order, classzone_idx, WMARK_HIGH);
 }
 
 /* Clear pgdat state for congested, dirty or under writeback. */
@@ -7180,9 +7177,8 @@ restart:
 		__fs_reclaim_release();
 		ret = try_to_freeze();
 		__fs_reclaim_acquire();
-		if (ret || kthread_should_stop() ||
-		    !atomic_long_read(&kswapd_waiters))
-			break;
+		if (ret || kthread_should_stop())
+			goto out;
 
 		/*
 		 * Raise priority if scanning rate is too low or there was no
@@ -7198,6 +7194,16 @@ restart:
 		 */
 		if (nr_boost_reclaim && !nr_reclaimed)
 			break;
+
+		/*
+		 * A short-lived allocation can drop the last waiter before
+		 * reserves recover. Restarting at DEF_PRIORITY after an empty
+		 * scan also turns shallow scans into repeated reclaim failures.
+		 * Only cut a productive pass short once the low mark is met.
+		 */
+		if (nr_reclaimed && !atomic_long_read(&kswapd_waiters) &&
+		    pgdat_watermark_ok(pgdat, sc.order, classzone_idx, WMARK_LOW))
+			goto out;
 
 		if (raise_priority || !nr_reclaimed)
 			sc.priority--;
@@ -7558,9 +7564,7 @@ static int kswapd_cpu_online(unsigned int cpu)
 int kswapd_run(int nid)
 {
 	pg_data_t *pgdat = NODE_DATA(nid);
-	struct kcompressd_data *kcd;
-	int ret = 0;
-	int hid;
+	int ret;
 
 	if (pgdat->kswapd)
 		return 0;
@@ -7575,56 +7579,8 @@ int kswapd_run(int nid)
 		return ret;
 	}
 
-	for (hid = 0; hid < MAX_KCOMPRESSD_THREADS; hid++) {
-		kcd = kmalloc(sizeof(*kcd), GFP_KERNEL);
-		if (!kcd) {
-			pr_err("Failed to allocate kcompressd data\n");
-			ret = -ENOMEM;
-			goto err;
-		}
-		kcd->pgdat = pgdat;
-		kcd->hid = hid;
-
-		ret = kfifo_alloc(&pgdat->kcompress_fifo[hid],
-				KCOMPRESS_FIFO_SIZE * sizeof(struct page *),
-				GFP_KERNEL);
-		if (ret) {
-			pr_err("%s: fail to kfifo_alloc\n", __func__);
-			kfree(kcd);
-			goto err;
-		}
-
-		pgdat->kcompressd[hid] =
-			kthread_create_on_node(kcompressd, kcd, nid,
-					"kcompressd%d-%d", nid, hid);
-		if (IS_ERR(pgdat->kcompressd[hid])) {
-			pr_err("Failed to start kcompressd on node %d, ret=%ld\n",
-					nid, PTR_ERR(pgdat->kcompressd[hid]));
-			ret = (int)PTR_ERR(pgdat->kcompressd[hid]);
-			pgdat->kcompressd[hid] = NULL;
-			kfree(kcd);
-			kfifo_free(&pgdat->kcompress_fifo[hid]);
-			goto err;
-		}
-		wake_up_process(pgdat->kcompressd[hid]);
-	}
-
+	kcompressd_run(nid);
 	return 0;
-
-err:
-	for (hid = 0; hid < MAX_KCOMPRESSD_THREADS; hid++) {
-		if (pgdat->kcompressd[hid]) {
-			struct task_struct *tsk = pgdat->kcompressd[hid];
-
-			pgdat->kcompressd[hid] = NULL;
-			kthread_stop(tsk);
-			/* complete leftover items before freeing the queue */
-			kcompressd_drain_queue(pgdat, hid);
-		}
-		if (kfifo_initialized(&pgdat->kcompress_fifo[hid]))
-			kfifo_free(&pgdat->kcompress_fifo[hid]);
-	}
-	return ret;
 }
 
 /*
@@ -7635,22 +7591,13 @@ void kswapd_stop(int nid)
 {
 	pg_data_t *pgdat = NODE_DATA(nid);
 	struct task_struct *kswapd = pgdat->kswapd;
-	int hid;
 
 	if (kswapd) {
 		kthread_stop(kswapd);
 		pgdat->kswapd = NULL;
 	}
 
-	for (hid = 0; hid < MAX_KCOMPRESSD_THREADS; hid++) {
-		if (pgdat->kcompressd[hid]) {
-			kthread_stop(pgdat->kcompressd[hid]);
-			pgdat->kcompressd[hid] = NULL;
-			/* complete leftover items before freeing the queue */
-			kcompressd_drain_queue(pgdat, hid);
-			kfifo_free(&pgdat->kcompress_fifo[hid]);
-		}
-	}
+	kcompressd_stop(nid);
 }
 
 static int __init kswapd_init(void)

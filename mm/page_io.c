@@ -12,7 +12,12 @@
  */
 
 #include <linux/mm.h>
+#include <linux/init.h>
 #include <linux/kernel_stat.h>
+#include <linux/kthread.h>
+#include <linux/memory_hotplug.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/gfp.h>
 #include <linux/pagemap.h>
 #include <linux/swap.h>
@@ -245,9 +250,116 @@ bad_bmap:
 
 /*
  * Number of pages each kcompressd thread may have queued. 0 stops queueing
- * new pages, so kswapd compresses them itself. The default is the full FIFO.
+ * new pages, so kswapd compresses them itself. E404: default 0 until the
+ * async swap_writepage()/reclaim contract is fixed.
  */
-int vm_kcompressd __read_mostly = KCOMPRESS_FIFO_SIZE;
+int vm_kcompressd __read_mostly;
+
+#ifdef CONFIG_KCOMPRESSD_STATS
+struct kcompressd_stats {
+	spinlock_t lock;
+	unsigned long queued;
+	unsigned long worker;
+	unsigned long assisted;
+	unsigned long fallback;
+	unsigned int peak;
+};
+
+static struct kcompressd_stats kcompressd_stats[MAX_NUMNODES];
+
+static int __init kcompressd_stats_init(void)
+{
+	int nid;
+
+	for (nid = 0; nid < MAX_NUMNODES; nid++)
+		spin_lock_init(&kcompressd_stats[nid].lock);
+	return 0;
+}
+early_initcall(kcompressd_stats_init);
+
+static int kcompressd_show(struct seq_file *m, void *v)
+{
+	int nid;
+
+	seq_printf(m, "limit %d\n", READ_ONCE(vm_kcompressd));
+	get_online_mems();
+	for_each_node_state(nid, N_MEMORY) {
+		pg_data_t *pgdat = NODE_DATA(nid);
+		struct kcompressd_stats *stats = &kcompressd_stats[nid];
+		unsigned long queued, worker, assisted, fallback;
+		unsigned int peak, depth = 0;
+		unsigned long flags;
+		bool running = false;
+		int hid;
+
+		spin_lock_irqsave(&stats->lock, flags);
+		queued = stats->queued;
+		worker = stats->worker;
+		assisted = stats->assisted;
+		fallback = stats->fallback;
+		peak = stats->peak;
+		spin_unlock_irqrestore(&stats->lock, flags);
+
+		for (hid = 0; hid < MAX_KCOMPRESSD_THREADS; hid++) {
+			if (!READ_ONCE(pgdat->kcompressd[hid]))
+				continue;
+			running = true;
+			depth += kfifo_len(&pgdat->kcompress_fifo[hid]) /
+				 sizeof(struct page *);
+		}
+
+		seq_printf(m, "node %d running %d depth %u peak %u\n",
+			   nid, running, depth, peak);
+		seq_printf(m, "queued %lu worker %lu assisted %lu fallback %lu\n",
+			   queued, worker, assisted, fallback);
+	}
+	put_online_mems();
+	return 0;
+}
+
+static int __init kcompressd_proc_init(void)
+{
+	proc_create_single("kcompressd", 0400, NULL, kcompressd_show);
+	return 0;
+}
+late_initcall(kcompressd_proc_init);
+
+static inline void kcompressd_account_store(pg_data_t *pgdat, int hid,
+					    bool queued, bool assisted)
+{
+	struct kcompressd_stats *stats = &kcompressd_stats[pgdat->node_id];
+	unsigned long flags;
+
+	spin_lock_irqsave(&stats->lock, flags);
+	if (queued) {
+		unsigned int depth;
+
+		depth = kfifo_len(&pgdat->kcompress_fifo[hid]) /
+			sizeof(struct page *);
+		stats->queued++;
+		stats->peak = max(stats->peak, depth);
+	} else {
+		stats->fallback++;
+	}
+	if (assisted)
+		stats->assisted++;
+	spin_unlock_irqrestore(&stats->lock, flags);
+}
+
+static inline void kcompressd_account_worker(pg_data_t *pgdat)
+{
+	struct kcompressd_stats *stats = &kcompressd_stats[pgdat->node_id];
+	unsigned long flags;
+
+	spin_lock_irqsave(&stats->lock, flags);
+	stats->worker++;
+	spin_unlock_irqrestore(&stats->lock, flags);
+}
+#else
+static inline void kcompressd_account_store(pg_data_t *pgdat, int hid,
+					    bool queued, bool assisted) { }
+static inline void kcompressd_account_worker(pg_data_t *pgdat) { }
+#endif
 
 static bool swap_sched_async_compress(struct page *page)
 {
@@ -255,6 +367,7 @@ static bool swap_sched_async_compress(struct page *page)
 	pg_data_t *pgdat = page_pgdat(page);
 	static atomic_t rr_cursor = ATOMIC_INIT(0);
 	unsigned int start_hid, i, limit;
+	unsigned long flags;
 	int hid;
 
 	limit = READ_ONCE(vm_kcompressd) * sizeof(page);
@@ -268,32 +381,37 @@ static bool swap_sched_async_compress(struct page *page)
 		return false;
 
 	sis = page_swap_info(page);
-	/*
-	 * zram in 4.19 does not implement rw_page, so SWP_SYNCHRONOUS_IO is
-	 * never set for it even though its compression runs synchronously in
-	 * the submitting context. Detect zram by its swap_slot_free_notify
-	 * callback, which is the only in-kernel user of that hook.
-	 */
-	if (!(data_race(sis->flags & SWP_SYNCHRONOUS_IO)) &&
-	    !(sis->bdev && sis->bdev->bd_disk &&
-	      sis->bdev->bd_disk->fops->swap_slot_free_notify))
+	/* BIO-based zram does not advertise SWP_SYNCHRONOUS_IO. */
+	if (!(READ_ONCE(sis->flags) & SWP_BLKDEV) ||
+	    !(READ_ONCE(sis->bdev->bd_disk->flags) & GENHD_FL_COMPRESSED_RAM))
 		return false;
 
 	start_hid = (unsigned int)atomic_inc_return(&rr_cursor) %
 		    MAX_KCOMPRESSD_THREADS;
 	for (i = 0; i < MAX_KCOMPRESSD_THREADS; i++) {
+		bool queued = false;
+
 		hid = (start_hid + i) % MAX_KCOMPRESSD_THREADS;
-		if (unlikely(!pgdat->kcompressd[hid]))
+		spin_lock_irqsave(&pgdat->kcompress_fifo_lock[hid], flags);
+		if (unlikely(!READ_ONCE(pgdat->kcompressd[hid]))) {
+			spin_unlock_irqrestore(&pgdat->kcompress_fifo_lock[hid], flags);
 			continue;
+		}
 
 		if (kfifo_len(&pgdat->kcompress_fifo[hid]) < limit &&
-		    kfifo_avail(&pgdat->kcompress_fifo[hid]) >= sizeof(page) &&
-		    kfifo_in(&pgdat->kcompress_fifo[hid], &page, sizeof(page))) {
+		    kfifo_avail(&pgdat->kcompress_fifo[hid]) >= sizeof(page))
+			queued = kfifo_in(&pgdat->kcompress_fifo[hid], &page,
+					  sizeof(page));
+		if (queued)
+			kcompressd_account_store(pgdat, hid, true, false);
+		spin_unlock_irqrestore(&pgdat->kcompress_fifo_lock[hid], flags);
+		if (queued) {
 			wake_up_interruptible(&pgdat->kcompressd_wait[hid]);
 			return true;
 		}
 	}
 
+	kcompressd_account_store(pgdat, 0, false, false);
 	return false;
 }
 
@@ -329,7 +447,7 @@ out:
 	return ret;
 }
 
-int kcompressd(void *p)
+static int kcompressd(void *p)
 {
 	struct kcompressd_data *kcd = (struct kcompressd_data *)p;
 	pg_data_t *pgdat = kcd->pgdat;
@@ -361,6 +479,7 @@ int kcompressd(void *p)
 				      &page, sizeof(page))) {
 				__swap_writepage(page, &wbc,
 						 end_swap_bio_write);
+				kcompressd_account_worker(pgdat);
 				cond_resched();
 			}
 		}
@@ -378,7 +497,7 @@ int kcompressd(void *p)
  * anymore (kswapd already stopped) or the entry is already detached
  * (kcompressd[hid] == NULL).
  */
-void kcompressd_drain_queue(pg_data_t *pgdat, int hid)
+static void kcompressd_drain_queue(pg_data_t *pgdat, int hid)
 {
 	struct page *page;
 	struct writeback_control wbc = {
@@ -397,7 +516,80 @@ void kcompressd_drain_queue(pg_data_t *pgdat, int hid)
 				&page, sizeof(page)))
 			break;
 		__swap_writepage(page, &wbc, end_swap_bio_write);
+		kcompressd_account_worker(pgdat);
 		cond_resched();
+	}
+}
+
+void kcompressd_run(int nid)
+{
+	pg_data_t *pgdat = NODE_DATA(nid);
+	struct kcompressd_data *kcd;
+	struct task_struct *worker;
+	int ret;
+	int hid;
+
+	if (!IS_ENABLED(CONFIG_ZRAM))
+		return;
+
+	for (hid = 0; hid < MAX_KCOMPRESSD_THREADS; hid++) {
+		kcd = kmalloc(sizeof(*kcd), GFP_KERNEL);
+		if (!kcd) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+		kcd->pgdat = pgdat;
+		kcd->hid = hid;
+
+		ret = kfifo_alloc(&pgdat->kcompress_fifo[hid],
+				KCOMPRESS_FIFO_SIZE * sizeof(struct page *),
+				GFP_KERNEL);
+		if (ret) {
+			kfree(kcd);
+			goto fail;
+		}
+
+		worker = kthread_create_on_node(kcompressd, kcd, nid,
+					"kcompressd%d-%d", nid, hid);
+		if (IS_ERR(worker)) {
+			ret = (int)PTR_ERR(worker);
+			kfree(kcd);
+			kfifo_free(&pgdat->kcompress_fifo[hid]);
+			goto fail;
+		}
+
+		wake_up_process(worker);
+		spin_lock_irq(&pgdat->kcompress_fifo_lock[hid]);
+		WRITE_ONCE(pgdat->kcompressd[hid], worker);
+		spin_unlock_irq(&pgdat->kcompress_fifo_lock[hid]);
+	}
+	return;
+fail:
+	kcompressd_stop(nid);
+	pr_warn("kcompressd%d: setup failed (%d), using synchronous swapout\n",
+		nid, ret);
+}
+
+void kcompressd_stop(int nid)
+{
+	pg_data_t *pgdat = NODE_DATA(nid);
+	unsigned long flags;
+	int hid;
+
+	for (hid = 0; hid < MAX_KCOMPRESSD_THREADS; hid++) {
+		struct task_struct *worker;
+
+		spin_lock_irqsave(&pgdat->kcompress_fifo_lock[hid], flags);
+		worker = READ_ONCE(pgdat->kcompressd[hid]);
+		WRITE_ONCE(pgdat->kcompressd[hid], NULL);
+		spin_unlock_irqrestore(&pgdat->kcompress_fifo_lock[hid], flags);
+		if (worker)
+			kthread_stop(worker);
+
+		/* Finish leftover writes even if threadfn never ran. */
+		kcompressd_drain_queue(pgdat, hid);
+		if (kfifo_initialized(&pgdat->kcompress_fifo[hid]))
+			kfifo_free(&pgdat->kcompress_fifo[hid]);
 	}
 }
 

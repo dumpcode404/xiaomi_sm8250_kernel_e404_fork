@@ -1487,7 +1487,12 @@ static int adreno_probe(struct platform_device *pdev)
 
 	adreno_sysfs_init(adreno_dev);
 
-	kgsl_pwrscale_init(&pdev->dev, CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR);
+	status = kgsl_pwrscale_init(&pdev->dev,
+			CONFIG_QCOM_ADRENO_DEFAULT_GOVERNOR);
+	if (status) {
+		dev_warn(&pdev->dev, "GPU power scaling disabled: %d\n", status);
+		status = 0;
+	}
 
 	/* Get the system cache slice descriptor for GPU */
 	adreno_dev->gpu_llc_slice = adreno_llc_getd(LLCC_GPU);
@@ -1554,6 +1559,9 @@ static int adreno_remove(struct platform_device *pdev)
 	device = KGSL_DEVICE(adreno_dev);
 	gpudev = ADRENO_GPU_DEVICE(adreno_dev);
 
+	/* Drain power sampling before releasing GPU resources. */
+	kgsl_pwrscale_close(device);
+
 	if (gpudev->remove != NULL)
 		gpudev->remove(adreno_dev);
 
@@ -1567,8 +1575,6 @@ static int adreno_remove(struct platform_device *pdev)
 	/* Release the system cache slice descriptor */
 	adreno_llc_putd(adreno_dev->gpu_llc_slice);
 	adreno_llc_putd(adreno_dev->gpuhtw_llc_slice);
-
-	kgsl_pwrscale_close(device);
 
 	adreno_dispatcher_close(adreno_dev);
 	adreno_ringbuffer_close(adreno_dev);
@@ -2653,28 +2659,25 @@ int adreno_set_constraint(struct kgsl_device *device,
 				struct kgsl_context *context,
 				struct kgsl_device_constraint *constraint)
 {
-	int status = 0;
+	struct kgsl_device_constraint_pwrlevel pwr = { 0 };
 
-	switch (constraint->type) {
-	case KGSL_CONSTRAINT_PWRLEVEL: {
-		struct kgsl_device_constraint_pwrlevel pwr;
-
-		if (constraint->size != sizeof(pwr)) {
-			status = -EINVAL;
-			break;
-		}
-
-		if (copy_from_user(&pwr,
-				(void __user *)constraint->data,
-				sizeof(pwr))) {
-			status = -EFAULT;
-			break;
-		}
+	if (constraint->type == KGSL_CONSTRAINT_PWRLEVEL ||
+	    constraint->type == KGSL_CONSTRAINT_L3_PWRLEVEL) {
+		if (constraint->size != sizeof(pwr))
+			return -EINVAL;
+		if (copy_from_user(&pwr, constraint->data, sizeof(pwr)))
+			return -EFAULT;
 		if (pwr.level >= KGSL_CONSTRAINT_PWR_MAXLEVELS) {
-			status = -EINVAL;
-			break;
+			if (constraint->type == KGSL_CONSTRAINT_PWRLEVEL)
+				return -EINVAL;
+			pwr.level = KGSL_CONSTRAINT_PWR_MAXLEVELS - 1;
 		}
+	}
 
+	/* Publish the type and level together with respect to submission. */
+	mutex_lock(&device->mutex);
+	switch (constraint->type) {
+	case KGSL_CONSTRAINT_PWRLEVEL:
 		context->pwr_constraint.type =
 				KGSL_CONSTRAINT_PWRLEVEL;
 		context->pwr_constraint.sub_type = pwr.level;
@@ -2682,7 +2685,6 @@ int adreno_set_constraint(struct kgsl_device *device,
 			context->id,
 			context->pwr_constraint.type,
 			context->pwr_constraint.sub_type);
-		}
 		break;
 	case KGSL_CONSTRAINT_NONE:
 		if (context->pwr_constraint.type == KGSL_CONSTRAINT_PWRLEVEL)
@@ -2692,27 +2694,12 @@ int adreno_set_constraint(struct kgsl_device *device,
 				context->pwr_constraint.sub_type);
 		context->pwr_constraint.type = KGSL_CONSTRAINT_NONE;
 		break;
-	case KGSL_CONSTRAINT_L3_PWRLEVEL: {
-		struct kgsl_device_constraint_pwrlevel pwr;
-
-		if (constraint->size != sizeof(pwr)) {
-			status = -EINVAL;
-			break;
-		}
-
-		if (copy_from_user(&pwr, constraint->data, sizeof(pwr))) {
-			status = -EFAULT;
-			break;
-		}
-		if (pwr.level >= KGSL_CONSTRAINT_PWR_MAXLEVELS)
-			pwr.level = KGSL_CONSTRAINT_PWR_MAXLEVELS - 1;
-
+	case KGSL_CONSTRAINT_L3_PWRLEVEL:
 		context->l3_pwr_constraint.type = KGSL_CONSTRAINT_L3_PWRLEVEL;
 		context->l3_pwr_constraint.sub_type = pwr.level;
 		trace_kgsl_user_pwrlevel_constraint(device, context->id,
 			context->l3_pwr_constraint.type,
 			context->l3_pwr_constraint.sub_type);
-		}
 		break;
 	case KGSL_CONSTRAINT_L3_NONE: {
 		unsigned int type = context->l3_pwr_constraint.type;
@@ -2725,19 +2712,15 @@ int adreno_set_constraint(struct kgsl_device *device,
 		}
 		break;
 	default:
-		status = -EINVAL;
-		break;
+		mutex_unlock(&device->mutex);
+		return -EINVAL;
 	}
 
-	/* If a new constraint has been set for a context, cancel the old one */
-	if ((status == 0) &&
-		(context->id == device->pwrctrl.constraint.owner_id)) {
-		trace_kgsl_constraint(device, device->pwrctrl.constraint.type,
-					device->pwrctrl.active_pwrlevel, 0);
-		device->pwrctrl.constraint.type = KGSL_CONSTRAINT_NONE;
-	}
-
-	return status;
+	if (constraint->type == KGSL_CONSTRAINT_PWRLEVEL ||
+	    constraint->type == KGSL_CONSTRAINT_NONE)
+		kgsl_pwrctrl_clear_constraint(device, context->id);
+	mutex_unlock(&device->mutex);
+	return 0;
 }
 
 static int adreno_setproperty(struct kgsl_device_private *dev_priv,

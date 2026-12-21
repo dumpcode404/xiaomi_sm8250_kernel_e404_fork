@@ -2045,6 +2045,8 @@ static int bq2597x_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_TI_SET_BUS_PROTECTION_FOR_QC3:
 		val->intval = 0;
 		break;
+	case POWER_SUPPLY_PROP_TI_SET_BUS_PROTECTION_FOR_PD:
+		return -ENODATA;
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		if (bq->mode == BQ25970_ROLE_MASTER)
 			val->strval = "bq2597x-master";
@@ -2072,6 +2074,7 @@ static int bq2597x_charger_set_property(struct power_supply *psy,
 				       const union power_supply_propval *val)
 {
 	struct bq2597x *bq = power_supply_get_drvdata(psy);
+	int ret;
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
@@ -2085,9 +2088,14 @@ static int bq2597x_charger_set_property(struct power_supply *psy,
 		bq2597x_set_bus_protection(bq, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_TI_SET_BUS_PROTECTION_FOR_PD:
-		bq_info("set bus ovp: %d,ac ovp:%d\n",bq->cfg->bus_ovp_th,bq->cfg->ac_ovp_th);
-		bq2597x_set_busovp_th(bq, bq->cfg->bus_ovp_th);
-		bq2597x_set_acovp_th(bq, bq->cfg->ac_ovp_th);
+		bq_info("set bus ovp: %d,ac ovp:%d\n", bq->cfg->bus_ovp_th,
+			bq->cfg->ac_ovp_th);
+		ret = bq2597x_set_busovp_th(bq, bq->cfg->bus_ovp_th);
+		if (ret < 0)
+			return ret;
+		ret = bq2597x_set_acovp_th(bq, bq->cfg->ac_ovp_th);
+		if (ret < 0)
+			return ret;
 		break;
 	case POWER_SUPPLY_PROP_CHARGING_MODE:
 		sc8551_set_charge_mode(bq, val->intval);

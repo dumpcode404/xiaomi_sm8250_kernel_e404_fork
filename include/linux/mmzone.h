@@ -338,12 +338,12 @@ struct page_vma_mapped_walk;
 #define LRU_REFS_FLAGS		(LRU_REFS_MASK | BIT(PG_referenced))
 
 
-#ifdef CONFIG_LRU_GEN
-
 enum {
 	LRU_GEN_ANON,
 	LRU_GEN_FILE,
 };
+
+#ifdef CONFIG_LRU_GEN
 
 enum {
 	LRU_GEN_CORE,
@@ -956,6 +956,7 @@ typedef struct pglist_data {
 	wait_queue_head_t kcompressd_wait[MAX_KCOMPRESSD_THREADS];
 	struct task_struct *kcompressd[MAX_KCOMPRESSD_THREADS];
 	struct kfifo kcompress_fifo[MAX_KCOMPRESSD_THREADS];
+	spinlock_t kcompress_fifo_lock[MAX_KCOMPRESSD_THREADS];
 
 #ifdef CONFIG_COMPACTION
 	int kcompactd_max_order;

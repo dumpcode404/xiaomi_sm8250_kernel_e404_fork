@@ -150,19 +150,26 @@ bool cass_rt_group_throttled(struct task_struct *p, int cpu)
 	return false;
 }
 
-/*
- * Returns true if @c is a CPU with the maximum possible original capacity and
- * there's only one such CPU in the system (i.e., if @c is the prime CPU).
- */
+/* Only avoid a unique prime CPU. An unset mask means all possible CPUs. */
 static __always_inline
 bool cass_prime_cpu(const struct cass_cpu_cand *c)
 {
-	/*
-	 * On arm64, the prime CPU is always the last CPU. If it doesn't have
-	 * the same original capacity as the prior CPU, then it is prime.
-	 */
-	return c->cpu == nr_cpu_ids - 1 &&
-	       arch_scale_cpu_capacity(nr_cpu_ids - 2) != SCHED_CAPACITY_SCALE;
+#ifdef CONFIG_PRIME_CPU_MASK
+	return is_power_of_2((unsigned int)CONFIG_PRIME_CPU_MASK) &&
+	       cpumask_test_cpu(c->cpu, cpu_prime_mask);
+#else
+	return false;
+#endif
+}
+
+static inline bool cass_shares_resources(int cpu, int prev_cpu, int prev_llc_id)
+{
+#ifdef CONFIG_SCHED_SMT
+	return cpus_share_resources(cpu, prev_cpu);
+#else
+	/* The previous CPU itself has already won or lost the tie. */
+	return READ_ONCE(per_cpu(sd_llc_id, cpu)) == prev_llc_id;
+#endif
 }
 
 /* Returns true if @a is a better CPU than @b */
@@ -184,8 +191,10 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 	if (a->eff_util > a->cap_max) {
 		/* Scaling by at least one preserves distinct integer loads. */
 		if (a->cap_max == b->cap_max && a->cap_max <= SCHED_CAPACITY_SCALE) {
-			if (a->eff_util != b->eff_util)
-				return a->eff_util < b->eff_util;
+			if (a->eff_util != b->eff_util) {
+				res = a->eff_util < b->eff_util ? 1 : -1;
+				goto done;
+			}
 		} else if (cass_cmp(b->eff_util * SCHED_CAPACITY_SCALE / b->cap_max,
 				    a->eff_util * SCHED_CAPACITY_SCALE / a->cap_max)) {
 			goto done;
@@ -201,15 +210,12 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 		goto done;
 
 	/*
-	 * Burst-wake protection: PELT utilization lags behind reality during
-	 * burst wakes. If a CPU has a significantly higher runqueue depth
-	 * (e.g., a gap of 2 or more tasks), penalize it to prevent pile-ups.
+	 * PELT lags burst wakes. Rank queues in two-task bands so a gap of
+	 * two always matters, without a pairwise threshold that can cycle
+	 * when utilization breaks ties between adjacent depths.
 	 */
-	if (a->nr_running >= b->nr_running + 2) {
-		res = -1;
-		goto done;
-	} else if (b->nr_running >= a->nr_running + 2) {
-		res = 1;
+	if (a->nr_running / 2 != b->nr_running / 2) {
+		res = a->nr_running < b->nr_running ? 1 : -1;
 		goto done;
 	}
 
@@ -232,8 +238,10 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 	}
 
 	/* Prefer the CPU with lower idle exit latency */
-	if (a->exit_lat != b->exit_lat)
-		return a->exit_lat < b->exit_lat;
+	if (a->exit_lat != b->exit_lat) {
+		res = a->exit_lat < b->exit_lat ? 1 : -1;
+		goto done;
+	}
 
 	/* Prefer the CPU with higher capacity */
 	if (cass_cmp(a->cap, b->cap))
@@ -252,8 +260,8 @@ bool cass_cpu_better(const struct cass_cpu_cand *a,
 
 	if (prev_llc_id >= 0) {
 		/* Prefer the CPU that shares cache resources with the previous CPU */
-		if (cass_cmp(cpus_share_resources(a->cpu, prev_cpu),
-			     cpus_share_resources(b->cpu, prev_cpu)))
+		if (cass_cmp(cass_shares_resources(a->cpu, prev_cpu, prev_llc_id),
+			     cass_shares_resources(b->cpu, prev_cpu, prev_llc_id)))
 			goto done;
 	} else {
 		/*
@@ -276,6 +284,23 @@ done:
 		return true;
 
 	return false;
+}
+
+static inline unsigned int cass_nr_running(struct rq *rq)
+{
+	unsigned int nr = READ_ONCE(rq->nr_running);
+	unsigned int queued, runnable;
+
+	if (!nr)
+		return 0;
+
+	/* Remote counters can change between reads. Bound both subtractions. */
+	queued = READ_ONCE(rq->cfs.h_nr_queued);
+	runnable = READ_ONCE(rq->cfs.h_nr_runnable);
+	if (runnable >= queued)
+		return nr;
+
+	return nr - min(nr, queued - runnable);
 }
 
 static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt)
@@ -316,7 +341,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 	    per_cpu(sd_llc_size, prev_cpu) >= nr_cpu_ids)
 		prev_llc_id = -1;
 	else
-		prev_llc_id = per_cpu(sd_llc_id, prev_cpu);
+		prev_llc_id = READ_ONCE(per_cpu(sd_llc_id, prev_cpu));
 
 	/*
 	 * Find the best CPU to wake @p on. Although idle_get_state() requires
@@ -335,15 +360,15 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		/* The prime CPU cannot displace an eligible idle CPU. */
 		curr->cpu = cpu;
 		if (has_idle && cass_prime_cpu(curr))
-			break;
+			continue;
 
 		/*
 		 * Check if this CPU is idle or only has SCHED_IDLE tasks. For
 		 * sync wakes, treat the current CPU as idle if @current is the
 		 * only running task.
 		 */
-		sync_idle = sync && cpu == this_cpu &&
-			    rq->nr_running - cfs_h_nr_delayed(rq) == 1;
+		curr->nr_running = cass_nr_running(rq);
+		sync_idle = sync && cpu == this_cpu && curr->nr_running == 1;
 		truly_idle = !sync_idle && available_idle_cpu(cpu);
 		is_idle = sync_idle || truly_idle || choose_sched_idle_rq(rq, p);
 
@@ -379,11 +404,10 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 				if (curr->rt_blocked)
 					continue;
 				best = NULL;
+				nr_cands = 1;
 			}
 		}
 
-		/* Track instantaneous runqueue depth to detect burst wakes */
-		curr->nr_running = READ_ONCE(rq->nr_running);
 
 		/* Get the original, maximum _possible_ capacity of this CPU */
 		curr->cap_orig = arch_scale_cpu_capacity(cpu);
@@ -419,7 +443,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 			      eff_min);
 
 		/* Check remaining capacity unless an explicit cap fits. */
-		curr->fits = fits_capacity(p_util, curr->cpu) ||
+		curr->fits = fits_capacity(p_util, curr->cap) ||
 			     (uc_max < SCHED_CAPACITY_SCALE && uc_max <= curr->cap_orig);
 
 		/* Ignore blocked load on an idle CPU if the task does not fit. */
@@ -436,9 +460,11 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync, bool rt
 		    !cass_prime_cpu(curr) &&
 		    (latency_sensitive ||
 		     uc_min <= arch_scale_min_freq_capacity(cpu))) {
-			if (!has_idle)
+			if (!has_idle) {
 				best = NULL;
-			has_idle = true;
+				nr_cands = 1;
+				has_idle = true;
+			}
 		} else if (has_idle) {
 			continue;
 		}

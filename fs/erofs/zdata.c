@@ -7,6 +7,7 @@
 #include "compress.h"
 #include <linux/overflow.h>
 #include <linux/prefetch.h>
+#include <linux/sched/mm.h>
 
 #include <trace/events/erofs.h>
 
@@ -775,9 +776,21 @@ err_out:
 }
 
 static void z_erofs_decompressqueue_work(struct work_struct *work);
+
+static inline bool z_erofs_in_atomic(void)
+{
+	if (rcu_preempt_depth())
+		return true;
+	if (!IS_ENABLED(CONFIG_PREEMPT_COUNT))
+		return true;
+	return !preemptible();
+}
+
 static void z_erofs_decompress_kickoff(struct z_erofs_decompressqueue *io,
 				       bool sync, int bios)
 {
+	unsigned int gfp_flag;
+
 	/* wake up the caller thread for sync decompression */
 	if (sync) {
 		if (!atomic_add_return(bios, &io->pending_bios))
@@ -789,11 +802,13 @@ static void z_erofs_decompress_kickoff(struct z_erofs_decompressqueue *io,
 	if (atomic_add_return(bios, &io->pending_bios))
 		return;
 	/* Use workqueue decompression for atomic contexts only */
-	if (in_atomic() || irqs_disabled()) {
+	if (z_erofs_in_atomic()) {
 		queue_work(z_erofs_workqueue, &io->u.work);
 		return;
 	}
+	gfp_flag = memalloc_noio_save();
 	z_erofs_decompressqueue_work(&io->u.work);
+	memalloc_noio_restore(gfp_flag);
 }
 
 static bool z_erofs_page_is_invalidated(struct page *page)

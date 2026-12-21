@@ -943,6 +943,8 @@ struct mem_cgroup *mem_cgroup_iter(struct mem_cgroup *root,
 	}
 
 	rcu_read_lock();
+restart:
+	memcg = NULL;
 
 	if (reclaim) {
 		struct mem_cgroup_per_node *mz;
@@ -950,7 +952,7 @@ struct mem_cgroup *mem_cgroup_iter(struct mem_cgroup *root,
 		mz = mem_cgroup_nodeinfo(root, reclaim->pgdat->node_id);
 		iter = &mz->iter[reclaim->priority];
 
-		if (prev && reclaim->generation != iter->generation)
+		if (prev && reclaim->generation != atomic_read(&iter->generation))
 			goto out_unlock;
 
 		while (1) {
@@ -969,20 +971,11 @@ struct mem_cgroup *mem_cgroup_iter(struct mem_cgroup *root,
 		}
 	}
 
-	if (pos)
-		css = &pos->css;
+	css = pos ? &pos->css : NULL;
 
 	for (;;) {
 		css = css_next_descendant_pre(css, &root->css);
 		if (!css) {
-			/*
-			 * Reclaimers share the hierarchy walk, and a
-			 * new one might jump in right at the end of
-			 * the hierarchy - make sure they see at least
-			 * one group and restart from the beginning.
-			 */
-			if (!prev)
-				continue;
 			break;
 		}
 
@@ -1008,15 +1001,30 @@ struct mem_cgroup *mem_cgroup_iter(struct mem_cgroup *root,
 		 * thread, so check that the value hasn't changed since we read
 		 * it to avoid reclaiming from the same cgroup twice.
 		 */
-		(void)cmpxchg(&iter->position, pos, memcg);
+		if (cmpxchg(&iter->position, pos, memcg) != pos) {
+			if (memcg && memcg != root_mem_cgroup)
+				css_put(&memcg->css);
+			if (pos)
+				css_put(&pos->css);
+			goto restart;
+		}
 
 		if (pos)
 			css_put(&pos->css);
 
-		if (!memcg)
-			iter->generation++;
-		else if (!prev)
-			reclaim->generation = iter->generation;
+		if (!memcg) {
+			atomic_inc(&iter->generation);
+
+			/*
+			 * Reclaimers share the hierarchy walk, and a
+			 * new one might jump in right at the end of
+			 * the hierarchy - make sure they see at least
+			 * one group and restart from the beginning.
+			 */
+			if (!prev)
+				goto restart;
+		} else if (!prev)
+			reclaim->generation = atomic_read(&iter->generation);
 	}
 
 out_unlock:
@@ -1410,7 +1418,7 @@ static bool mem_cgroup_out_of_memory(struct mem_cgroup *memcg, gfp_t gfp_mask,
 	 * A few threads which were not waiting at mutex_lock_killable() can
 	 * fail to bail out. Therefore, check again after holding oom_lock.
 	 */
-	ret = should_force_charge() || out_of_memory(&oc);
+	ret = out_of_memory(&oc);
 	mutex_unlock(&oom_lock);
 	return ret;
 }
@@ -2009,15 +2017,17 @@ static bool consume_stock(struct mem_cgroup *memcg, unsigned int nr_pages)
 static void drain_stock(struct memcg_stock_pcp *stock)
 {
 	struct mem_cgroup *old = stock->cached;
+	unsigned int nr_pages = stock->nr_pages;
 
-	if (stock->nr_pages) {
-		page_counter_uncharge(&old->memory, stock->nr_pages);
+	if (nr_pages) {
+		page_counter_uncharge(&old->memory, nr_pages);
 		if (do_memsw_account())
-			page_counter_uncharge(&old->memsw, stock->nr_pages);
-		css_put_many(&old->css, stock->nr_pages);
+			page_counter_uncharge(&old->memsw, nr_pages);
 		stock->nr_pages = 0;
 	}
-	stock->cached = NULL;
+	WRITE_ONCE(stock->cached, NULL);
+	if (nr_pages)
+		css_put_many(&old->css, nr_pages);
 }
 
 static void drain_local_stock(struct work_struct *dummy)
@@ -2111,6 +2121,14 @@ static int memcg_hotplug_cpu_dead(unsigned int cpu)
 	stock = &per_cpu(memcg_stock, cpu);
 	drain_stock(stock);
 
+	/*
+	 * A drain work queued before the CPU went away is executed by an
+	 * unbound worker on some other CPU and clears that CPU's flag, so
+	 * clear the flag here to make this stock drainable again once the
+	 * CPU comes back online.
+	 */
+	clear_bit(FLUSHING_CACHED_CHARGE, &stock->flags);
+
 	for_each_mem_cgroup(memcg) {
 		int i;
 
@@ -2200,10 +2218,12 @@ static int try_charge(struct mem_cgroup *memcg, gfp_t gfp_mask,
 {
 	unsigned int batch = max(MEMCG_CHARGE_BATCH, nr_pages);
 	int nr_retries = MEM_CGROUP_RECLAIM_RETRIES;
+	int ret = 0;
 	struct mem_cgroup *mem_over_limit;
 	struct page_counter *counter;
 	unsigned long nr_reclaimed;
-	unsigned int reclaim_options = MEMCG_RECLAIM_MAY_SWAP;
+	unsigned int reclaim_options;
+	bool raised_max_event = false;
 	bool drained = false;
 	bool oomed = false;
 	enum oom_status oom_status;
@@ -2215,6 +2235,7 @@ retry:
 	if (consume_stock(memcg, nr_pages))
 		return 0;
 
+	reclaim_options = MEMCG_RECLAIM_MAY_SWAP;
 	if (!do_memsw_account() ||
 	    page_counter_try_charge(&memcg->memsw, batch, &counter)) {
 		if (page_counter_try_charge(&memcg->memory, batch, &counter))
@@ -2276,6 +2297,7 @@ retry:
 		goto nomem;
 
 	memcg_memory_event(mem_over_limit, MEMCG_MAX);
+	raised_max_event = true;
 
 	psi_memstall_enter(&pflags);
 	nr_reclaimed = try_to_free_mem_cgroup_pages(mem_over_limit, nr_pages,
@@ -2344,8 +2366,10 @@ retry:
 		goto nomem;
 	}
 nomem:
-	if (!(gfp_mask & __GFP_NOFAIL))
-		return -ENOMEM;
+	if (!(gfp_mask & __GFP_NOFAIL)) {
+		ret = -ENOMEM;
+		goto out;
+	}
 force:
 	/*
 	 * The allocation either can't fail or will lead to more memory
@@ -2356,8 +2380,15 @@ force:
 	if (do_memsw_account())
 		page_counter_charge(&memcg->memsw, nr_pages);
 	css_get_many(&memcg->css, nr_pages);
+out:
+	/*
+	 * Don't forget to raise a MEMCG_MAX event for forced or rejected
+	 * requests.
+	 */
+	if (!raised_max_event)
+		memcg_memory_event(mem_over_limit, MEMCG_MAX);
 
-	return 0;
+	return ret;
 
 done_restock:
 	css_get_many(&memcg->css, batch);
@@ -2839,6 +2870,10 @@ static int mem_cgroup_resize_max(struct mem_cgroup *memcg,
 		if (!ret)
 			break;
 
+		/* cgroup_rmdir() waits for us with cgroup_mutex held. */
+		if (memcg_is_dying(memcg))
+			break;
+
 		if (!drained) {
 			drain_all_stock(memcg);
 			drained = true;
@@ -2978,6 +3013,10 @@ static int mem_cgroup_force_empty(struct mem_cgroup *memcg)
 
 		if (signal_pending(current))
 			return -EINTR;
+
+		/* cgroup_rmdir() waits for us with cgroup_mutex held. */
+		if (memcg_is_dying(memcg))
+			break;
 
 		progress = try_to_free_mem_cgroup_pages(memcg, 1, GFP_KERNEL,
 						MEMCG_RECLAIM_MAY_SWAP, NULL);
@@ -3572,7 +3611,7 @@ static int mem_cgroup_swappiness_write(struct cgroup_subsys_state *css,
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
 
-	/* E404: the global swappiness is locked at 200, so do not let the
+	/* E404: the global swappiness is locked at 80, so do not let the
 	 * legacy cgroup v1 root file write it behind userspace's back.
 	 */
 	if (!css->parent)
@@ -4740,6 +4779,13 @@ static void mem_cgroup_css_free(struct cgroup_subsys_state *css)
 	mem_cgroup_remove_from_trees(memcg);
 	memcg_free_shrinker_maps(memcg);
 	memcg_free_kmem(memcg);
+
+	/*
+	 * The css_create() error path bypasses normal CSS release, leaving
+	 * CSS_RELEASED clear. Drop any private ID that is still reserved.
+	 */
+	if (!css_is_released(css))
+		mem_cgroup_id_remove(memcg);
 	mem_cgroup_free(memcg);
 }
 
@@ -4762,6 +4808,7 @@ static void mem_cgroup_css_reset(struct cgroup_subsys_state *css)
 
 	page_counter_set_max(&memcg->memory, PAGE_COUNTER_MAX);
 	page_counter_set_max(&memcg->swap, PAGE_COUNTER_MAX);
+	WRITE_ONCE(memcg->oom_group, false);
 	page_counter_set_max(&memcg->memsw, PAGE_COUNTER_MAX);
 	page_counter_set_max(&memcg->kmem, PAGE_COUNTER_MAX);
 	page_counter_set_max(&memcg->tcpmem, PAGE_COUNTER_MAX);
@@ -5619,7 +5666,8 @@ static ssize_t memory_high_write(struct kernfs_open_file *of,
 	memcg->high = high;
 
 	nr_pages = page_counter_read(&memcg->memory);
-	if (nr_pages > high)
+	/* cgroup_rmdir() waits for us with cgroup_mutex held. */
+	if (nr_pages > high && !memcg_is_dying(memcg))
 		try_to_free_mem_cgroup_pages(memcg, nr_pages - high,
 					     GFP_KERNEL,
 					     MEMCG_RECLAIM_MAY_SWAP, NULL);
@@ -5670,6 +5718,10 @@ static ssize_t memory_max_write(struct kernfs_open_file *of,
 			err = -EINTR;
 			break;
 		}
+
+		/* cgroup_rmdir() waits for us with cgroup_mutex held. */
+		if (memcg_is_dying(memcg))
+			break;
 
 		if (!drained) {
 			drain_all_stock(memcg);
@@ -5884,6 +5936,10 @@ static ssize_t memory_reclaim(struct kernfs_open_file *of, char *buf,
 
 		if (signal_pending(current))
 			return -EINTR;
+
+		/* cgroup_rmdir() waits for us with cgroup_mutex held. */
+		if (memcg_is_dying(memcg))
+			return -EAGAIN;
 
 		/*
 		 * This is the final attempt, drain percpu lru caches in the

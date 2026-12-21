@@ -75,6 +75,7 @@ struct skipped_freq {
 
 struct cpufreq_qcom {
 	struct cpufreq_frequency_table *table;
+	cpumask_t *opp_cpus;
 	void __iomem *reg_bases[REG_ARRAY_SIZE];
 	cpumask_t related_cpus;
 	unsigned int max_cores;
@@ -89,7 +90,7 @@ struct cpufreq_qcom {
 	struct skipped_freq skip_data;
 	int dcvsh_irq;
 	char dcvsh_irq_name[MAX_FN_SIZE];
-	bool exited;
+
 	struct device *irq_dev;
 	struct thermal_cooling_device *cdev;
 	enum {
@@ -106,6 +107,7 @@ struct cpufreq_counter {
 };
 
 struct cpufreq_cooling_cdev {
+	struct cpufreq_cooling_cdev *next;
 	int cpu_id;
 	bool cpu_cooling_state;
 	struct thermal_cooling_device *cdev;
@@ -306,16 +308,10 @@ u64 qcom_cpufreq_get_cpu_cycle_counter(int cpu)
 	val = readl_relaxed_no_log(cpu_domain->reg_bases[REG_CYCLE_CNTR] +
 				   offset);
 
-	if (val < cpu_counter->prev_cycle_counter) {
-		/* Handle counter overflow */
-		cpu_counter->total_cycle_counter += UINT_MAX -
-			cpu_counter->prev_cycle_counter + val;
-		cpu_counter->prev_cycle_counter = val;
-	} else {
-		cpu_counter->total_cycle_counter += val -
-			cpu_counter->prev_cycle_counter;
-		cpu_counter->prev_cycle_counter = val;
-	}
+	/* Subtract at the hardware counter width before widening the delta. */
+	cpu_counter->total_cycle_counter +=
+		(u32)(val - cpu_counter->prev_cycle_counter);
+	cpu_counter->prev_cycle_counter = val;
 	cycle_counter_ret = cpu_counter->total_cycle_counter;
 	spin_unlock_irqrestore(&cpu_counter->lock, flags);
 
@@ -329,18 +325,17 @@ qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 {
 	struct cpufreq_qcom *c = policy->driver_data;
 	unsigned long flags;
-	unsigned long freq = policy->freq_table[index].frequency;
 
 	if (c->skip_data.skip && index == c->skip_data.high_temp_index) {
 		spin_lock_irqsave(&c->skip_data.lock, flags);
-		writel_relaxed(c->skip_data.final_index,
-			       c->reg_bases[REG_PERF_STATE]);
-		fie_rate_set(policy->cpu, freq); /* Added for FIE */
+		index = c->skip_data.final_index;
+		writel_relaxed(index, c->reg_bases[REG_PERF_STATE]);
+		fie_rate_set(policy->cpu, c->table[index].driver_data);
 		spin_unlock_irqrestore(&c->skip_data.lock, flags);
 	} else {
 		local_irq_save(flags);
 		writel_relaxed(index, c->reg_bases[REG_PERF_STATE]);
-		fie_rate_set(policy->cpu, freq); /* Added for FIE */
+		fie_rate_set(policy->cpu, c->table[index].driver_data);
 		local_irq_restore(flags);
 	}
 
@@ -360,7 +355,7 @@ static unsigned int qcom_cpufreq_hw_get(unsigned int cpu)
 	index = readl_relaxed(c->reg_bases[REG_PERF_STATE]);
 	index = min(index, c->lut_max_entries - 1);
 
-	return c->table[index].frequency;
+	return c->table[index].driver_data;
 }
 
 static unsigned int
@@ -470,15 +465,14 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 
 	struct cpufreq_qcom *c = qcom_freq_domain_map[cpu];
 
-	if (c->irq_dev)
-		irq_set_affinity_hint(c->dcvsh_irq, &c->related_cpus);
-	mutex_lock(&c->dcvsh_lock);
-	c->exited = true;
 	if (c->irq_dev) {
+		irq_set_affinity_hint(c->dcvsh_irq, &c->related_cpus);
+		mutex_lock(&c->dcvsh_lock);
+
 		c->lmh_state = LMH_ARMED;
 		enable_irq(c->dcvsh_irq);
+		mutex_unlock(&c->dcvsh_lock);
 	}
-	mutex_unlock(&c->dcvsh_lock);
 
 	if (c->cdev)
 		return;
@@ -601,7 +595,7 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 	u32 vc;
 	u32 max_cc = 0;
 	unsigned long cpu;
-	int ret, of_len, max_index;
+	int ret, of_len, max_index = -1, startup_index = -1;
 	u32 *of_table = NULL;
 	char tbl_name[] = "qcom,cpufreq-table-##";
 	bool invalidate_freq;
@@ -609,6 +603,11 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 	c->table = devm_kcalloc(dev, lut_max_entries + 1,
 				sizeof(*c->table), GFP_KERNEL);
 	if (!c->table)
+		return -ENOMEM;
+
+	c->opp_cpus = devm_kcalloc(dev, lut_max_entries, sizeof(*c->opp_cpus),
+				  GFP_KERNEL);
+	if (!c->opp_cpus)
 		return -ENOMEM;
 
 	snprintf(tbl_name, sizeof(tbl_name), "qcom,cpufreq-table-%d",
@@ -660,7 +659,9 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 		else
 			c->table[i].frequency = c->cpu_hw_rate / 1000;
 
+		/* Keep hardware readback in kHz even for rows hidden by DT. */
 		cur_freq = c->table[i].frequency;
+		c->table[i].driver_data = cur_freq;
 
 		dev_dbg(dev, "index=%d freq=%d, core_count %d\n",
 			i, c->table[i].frequency, core_count);
@@ -680,7 +681,9 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 				c->table[i].flags = CPUFREQ_BOOST_FREQ;
 
 			if (core_count != c->max_cores) {
-				if (core_count == (c->max_cores - 1)) {
+				if (core_count == c->max_cores - 1 && i &&
+				    i + 1 < lut_max_entries &&
+				    c->table[i - 1].driver_data != cur_freq) {
 					c->skip_data.skip = true;
 					c->skip_data.high_temp_index = i;
 					c->skip_data.freq = cur_freq;
@@ -688,10 +691,10 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 					c->skip_data.final_index = i + 1;
 					c->skip_data.low_temp_index = i + 1;
 					c->skip_data.prev_freq =
-							c->table[i-1].frequency;
+						c->table[i - 1].driver_data;
 					c->skip_data.prev_index = i - 1;
 					c->skip_data.prev_cc = prev_cc;
-				} else {
+				} else if (core_count != c->max_cores - 1) {
 					cur_freq = CPUFREQ_ENTRY_INVALID;
 					c->table[i].flags = CPUFREQ_BOOST_FREQ;
 				}
@@ -706,33 +709,60 @@ static int qcom_cpufreq_hw_read_lut(struct platform_device *pdev,
 					struct cpufreq_frequency_table *prev =
 								&c->table[i - 1];
 
+					/* A repeated end marker is not a thermal alternate. */
+					if (c->skip_data.low_temp_index == i &&
+					    prev_cc == core_count)
+						c->skip_data.skip = false;
+
 					if (prev_freq == CPUFREQ_ENTRY_INVALID)
 						prev->flags = CPUFREQ_BOOST_FREQ;
 				break;
 			}
 			invalidate_freq = false;
+			/* Retain the previous selectable row for the startup vote. */
+			startup_index = max_index;
 			max_index = i;
 		}
 
 		prev_cc = core_count;
 		prev_freq = cur_freq;
 
+		if (invalidate_freq)
+			continue;
+
 		for_each_cpu(cpu, &c->related_cpus) {
+			unsigned long hz = c->table[i].frequency * HZ_PER_KHZ;
+			struct dev_pm_opp *opp;
+
 			cpu_dev = get_cpu_device(cpu);
 			if (!cpu_dev)
 				continue;
-			if (!invalidate_freq)
-				dev_pm_opp_add(cpu_dev, c->table[i].frequency * 1000,
-								volt);
+
+			/* Duplicate OPPs also return success from dev_pm_opp_add(). */
+			if (dev_pm_opp_get_opp_count(cpu_dev) > 0) {
+				opp = dev_pm_opp_find_freq_exact(cpu_dev, hz, true);
+				if (!IS_ERR(opp)) {
+					dev_pm_opp_put(opp);
+					continue;
+				}
+			}
+
+			if (!dev_pm_opp_add(cpu_dev, hz, volt))
+				cpumask_set_cpu(cpu, &c->opp_cpus[i]);
 		}
 	}
+
+	if (max_index < 0)
+		return -EINVAL;
+	if (startup_index < 0)
+		startup_index = max_index;
 
 	c->lut_max_entries = i;
 	c->table[i].frequency = CPUFREQ_TABLE_END;
 
 	for_each_cpu(cpu, &c->related_cpus) {
 		per_cpu(cpufreq_boost_pcpu, cpu).c = c;
-		per_cpu(cpufreq_boost_pcpu, cpu).max_index = max_index - 1;
+		per_cpu(cpufreq_boost_pcpu, cpu).max_index = startup_index;
 	}
 
 	if (of_table)
@@ -775,6 +805,7 @@ static int qcom_get_related_cpus(int index, struct cpumask *m)
 		if (ret < 0)
 			continue;
 
+		of_node_put(args.np);
 		if (index == args.args[0])
 			cpumask_set_cpu(cpu, m);
 
@@ -787,7 +818,7 @@ static int qcom_get_related_cpus(int index, struct cpumask *m)
 static void qcom_cpufreq_release_domain(void *arg)
 {
 	struct cpufreq_qcom *c = arg;
-	struct device *dev = get_cpu_device(cpumask_first(&c->related_cpus));
+	unsigned int i;
 	int cpu;
 
 	if (c->irq_dev) {
@@ -797,9 +828,16 @@ static void qcom_cpufreq_release_domain(void *arg)
 		put_device(c->irq_dev);
 	}
 
-	/* The LUT adds the dynamic OPPs on the first CPU in the domain. */
-	if (dev)
-		dev_pm_opp_remove_all_dynamic(dev);
+	for (i = 0; i < c->lut_max_entries; i++) {
+		unsigned long hz = c->table[i].driver_data * HZ_PER_KHZ;
+
+		for_each_cpu(cpu, &c->opp_cpus[i]) {
+			struct device *dev = get_cpu_device(cpu);
+
+			if (dev)
+				dev_pm_opp_remove(dev, hz);
+		}
+	}
 	for_each_cpu(cpu, &c->related_cpus) {
 		qcom_freq_domain_map[cpu] = NULL;
 		per_cpu(cpufreq_boost_pcpu, cpu).c = NULL;
@@ -863,19 +901,22 @@ static int qcom_cpu_resources_init(struct platform_device *pdev,
 	c->xo_rate = xo_rate;
 	c->cpu_hw_rate = cpu_hw_rate;
 
-	ret = qcom_cpufreq_hw_read_lut(pdev, c, index);
-	if (ret) {
-		dev_err(dev, "Domain-%d failed to read LUT\n", index);
-		return ret;
-	}
-
+	/* Defer before installing OPPs or publishing per-CPU pointers. */
 	if (of_find_property(dev->of_node, "interrupts", NULL)) {
 		c->dcvsh_irq = of_irq_get(dev->of_node, index);
+		if (c->dcvsh_irq == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		if (c->dcvsh_irq > 0) {
 			mutex_init(&c->dcvsh_lock);
 			INIT_DELAYED_WORK(&c->freq_poll_work,
 					limits_dcvsh_poll);
 		}
+	}
+
+	ret = qcom_cpufreq_hw_read_lut(pdev, c, index);
+	if (ret) {
+		dev_err(dev, "Domain-%d failed to read LUT\n", index);
+		return ret;
 	}
 
 	for_each_cpu(cpu_r, &c->related_cpus)
@@ -930,8 +971,10 @@ static int qcom_resources_init(struct platform_device *pdev)
 
 		ret = of_parse_phandle_with_args(cpu_np, "qcom,freq-domain",
 				"#freq-domain-cells", 0, &args);
+		of_node_put(cpu_np);
 		if (ret < 0)
 			return ret;
+		of_node_put(args.np);
 
 		of_node_put(args.np);
 		ret = qcom_cpu_resources_init(pdev, cpu, args.args[0],
@@ -1023,14 +1066,19 @@ static int cpufreq_hw_register_cooling_device(struct platform_device *pdev)
 	for_each_available_child_of_node(np, cpu_np) {
 		cpu_cdev = devm_kzalloc(&pdev->dev, sizeof(*cpu_cdev),
 				GFP_KERNEL);
-		if (!cpu_cdev)
+		if (!cpu_cdev) {
+			of_node_put(cpu_np);
 			return -ENOMEM;
+		}
 		cpu_cdev->cpu_id = -1;
 		cpu_cdev->cpu_cooling_state = false;
 		cpu_cdev->cdev = NULL;
 		cpu_cdev->np = cpu_np;
 
 		phandle = of_parse_phandle(cpu_np, "qcom,cooling-cpu", 0);
+		if (!phandle)
+			continue;
+
 		for_each_possible_cpu(cpu) {
 			policy = cpufreq_cpu_get_raw(cpu);
 			if (!policy)
@@ -1056,11 +1104,14 @@ static int cpufreq_hw_register_cooling_device(struct platform_device *pdev)
 						c->skip_data.high_temp_index;
 					break;
 				}
+				cpu_cdev->next = platform_get_drvdata(pdev);
+				platform_set_drvdata(pdev, cpu_cdev);
 				pr_info("CPUFREQ-HW cooling device %d %s\n",
-						cpu, cdev_name);
+					cpu, cdev_name);
 				break;
 			}
 		}
+		of_node_put(phandle);
 	}
 
 	return 0;
@@ -1096,6 +1147,7 @@ static int qcom_cpufreq_hw_driver_probe(struct platform_device *pdev)
 	of_platform_populate(pdev->dev.of_node, NULL, NULL, &pdev->dev);
 
 	cpufreq_hw_register_cooling_device(pdev);
+	fie_cpufreq_ready(true);
 
 	return 0;
 }
@@ -1109,8 +1161,19 @@ static const struct of_device_id qcom_cpufreq_hw_match[] = {
 
 static int qcom_cpufreq_hw_driver_remove(struct platform_device *pdev)
 {
+	struct cpufreq_cooling_cdev *cooling = platform_get_drvdata(pdev);
+
+	/* The thermal index callbacks need a live CPUFreq policy. */
+	while (cooling) {
+		thermal_cooling_device_unregister(cooling->cdev);
+		cooling = cooling->next;
+	}
+	platform_set_drvdata(pdev, NULL);
+
 	if (hp_registered)
 		cpuhp_remove_state_nocalls(CPUHP_AP_ONLINE);
+
+	fie_cpufreq_ready(false);
 
 	/* Let ->offline() stop polling before releasing domain resources. */
 	return cpufreq_unregister_driver(&cpufreq_qcom_hw_driver);

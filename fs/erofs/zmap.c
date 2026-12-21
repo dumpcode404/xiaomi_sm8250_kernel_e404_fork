@@ -191,6 +191,10 @@ static int legacy_load_cluster_from_disk(struct z_erofs_maprecorder *m,
 	case Z_EROFS_VLE_CLUSTER_TYPE_PLAIN:
 	case Z_EROFS_VLE_CLUSTER_TYPE_HEAD:
 		m->clusterofs = le16_to_cpu(di->di_clusterofs);
+		if (m->clusterofs >= 1 << vi->z_logical_clusterbits) {
+			DBG_BUGON(1);
+			return -EFSCORRUPTED;
+		}
 		m->pblk = le32_to_cpu(di->di_u.blkaddr);
 		break;
 	default:
@@ -581,7 +585,7 @@ int z_erofs_map_blocks_iter(struct inode *inode,
 
 	err = z_erofs_get_extent_compressedlen(&m, initial_lcn);
 	if (err)
-		goto out;
+		goto unmap_out;
 unmap_out:
 	if (m.kaddr)
 		kunmap_atomic(m.kaddr);

@@ -2,6 +2,7 @@
 
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/jiffies.h>
 #include <linux/string.h>
 #include <linux/power_supply.h>
 #include <linux/delay.h>
@@ -355,7 +356,20 @@ static bool pd_disable_cp_by_jeita_status(struct usbpd_pm *pdpm)
 /* get bq27z561 fastcharge mode to enable or disabled */
 static bool pd_get_bms_digest_verified(struct usbpd_pm *pdpm)
 {
-		return true;
+	union power_supply_propval pval;
+	int rc;
+
+	if (!pdpm->bms_psy)
+		return false;
+
+	rc = power_supply_get_property(pdpm->bms_psy,
+				POWER_SUPPLY_PROP_AUTHENTIC, &pval);
+	if (rc < 0) {
+		pr_info("Couldn't read battery authentication: %d\n", rc);
+		return false;
+	}
+
+	return true;
 }
 
 /* get bq27z561 chip ok*/
@@ -1210,7 +1224,9 @@ reg[%d-%d-%d-%d-%d],step[%d-%d-%d-%d-%d-%d-%d-%d],pmconfig[%d-%d-%d,%d-%d-%d-%d]
 		return PM_ALGO_RET_UNSUPPORT_PPSTA;
 	} else if (pm_config.cp_sec_enable) {
 		pdpm->master_ibus_below_critical_low_count = 0;
-	} else if (pdpm->sw.night_charging) {
+	}
+
+	if (pdpm->sw.night_charging) {
 		pr_info("night charging enabled[%d]\n", pdpm->sw.night_charging);
 		return PM_ALGO_RET_NIGHT_CHARGING;
 	}
@@ -1278,6 +1294,18 @@ static void usbpd_pm_move_state(struct usbpd_pm *pdpm, enum pm_state state)
 	pdpm->state = state;
 }
 
+/* Keep the switching charger available while a failing PPS path settles. */
+static bool usbpd_pm_cp_cooling_down(struct usbpd_pm *pdpm)
+{
+	unsigned long delay;
+
+	if (pdpm->cp_failures < 2)
+		return false;
+
+	delay = pdpm->cp_failures == 2 ? 5 * HZ : 30 * HZ;
+	return time_before(jiffies, pdpm->last_cp_failure + delay);
+}
+
 static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 {
 	int ret;
@@ -1293,6 +1321,8 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 	case PD_PM_STATE_ENTRY:
 		stop_sw = false;
 		recover = false;
+		if (usbpd_pm_cp_cooling_down(pdpm))
+			break;
 
 		usbpd_pm_check_night_charging_enabled(pdpm);
 		/* update new fcc from bms charge current */
@@ -1476,6 +1506,11 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 			usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_EXIT);
 			break;
 		} else if (ret == PM_ALGO_RET_CHG_DISABLED) {
+			if (time_after_eq(jiffies, pdpm->last_cp_failure + 60 * HZ))
+				pdpm->cp_failures = 0;
+			if (pdpm->cp_failures < 3)
+				pdpm->cp_failures++;
+			pdpm->last_cp_failure = jiffies;
 			pr_info("Move to switch charging, will try to recover flash charging:%d\n",
 					ret);
 			recover = true;
@@ -1510,19 +1545,7 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 		break;
 
 	case PD_PM_STATE_FC2_EXIT:
-		/* select default 5V*/
-		usbpd_select_pdo(pdpm->pd, 1, 0, 0);
-		pdpm->no_need_en_slave_bq = false;
-		pdpm->master_ibus_below_critical_low_count = 0;
-		pdpm->chip_ok_count = 0;
-
-		if (pdpm->fcc_votable) {
-			vote(pdpm->fcc_votable, BQ_TAPER_FCC_VOTER,
-					false, 0);
-			vote(pdpm->fcc_votable, BQ_TAPER_CELL_HGIH_FCC_VOTER,
-					false, 0);
-		}
-
+		/* Stop both pumps before requesting the fallback PDO. */
 #if defined(CONFIG_CHARGER_LN8000)
 		if (pm_config.cp_sec_enable && pdpm->cp_sec.charge_enabled) {
 			usbpd_pm_enable_cp_sec(pdpm, false);
@@ -1544,12 +1567,27 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 			usbpd_pm_check_cp_sec_enabled(pdpm);
 		}
 #endif
+		msleep(5);
+
+		/* select default 5V*/
+		usbpd_select_pdo(pdpm->pd, 1, 0, 0);
+		pdpm->no_need_en_slave_bq = false;
+		pdpm->master_ibus_below_critical_low_count = 0;
+		pdpm->chip_ok_count = 0;
+
+		if (pdpm->fcc_votable) {
+			vote(pdpm->fcc_votable, BQ_TAPER_FCC_VOTER,
+					false, 0);
+			vote(pdpm->fcc_votable, BQ_TAPER_CELL_HGIH_FCC_VOTER,
+					false, 0);
+		}
 
 		if (stop_sw && pdpm->sw.charge_enabled)
 			usbpd_pm_enable_sw(pdpm, false);
 		else if (!stop_sw && !pdpm->sw.charge_enabled)
 			usbpd_pm_enable_sw(pdpm, true);
 
+		msleep(50);
 		usbpd_pm_check_sw_enabled(pdpm);
 
 		if (recover)
@@ -1594,6 +1632,7 @@ static void usbpd_pm_disconnect(struct usbpd_pm *pdpm)
 	union power_supply_propval pval = {0, };
 
 	cancel_delayed_work_sync(&pdpm->pm_work);
+	pdpm->cp_failures = 0;
 
 
 #if defined(CONFIG_CHARGER_LN8000)

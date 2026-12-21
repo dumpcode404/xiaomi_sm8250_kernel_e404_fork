@@ -80,27 +80,8 @@ static int thirty	= 30;
 static int hundred	= 100;
 static int minus_fifty = -50;
 
-DEFINE_STATIC_KEY_FALSE(sched_pelt_multiplier);
-unsigned int sysctl_sched_pelt_multiplier = 0;
+DEFINE_STATIC_KEY_MAYBE(CONFIG_JUMP_LABEL, sched_pelt_multiplier);
 
-#ifdef CONFIG_JUMP_LABEL
-/* Handler to safely toggle the static branch when written to */
-int sched_pelt_multiplier_handler(struct ctl_table *table, int write,
-                                  void __user *buffer, size_t *lenp,
-                                  loff_t *ppos)
-{
-    int ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
-    if (ret || !write)
-        return ret;
-
-    if (sysctl_sched_pelt_multiplier)
-        static_branch_enable(&sched_pelt_multiplier);
-    else
-        static_branch_disable(&sched_pelt_multiplier);
-
-    return 0;
-}
-#endif
 
 static int __init setup_sched_thermal_decay_shift(char *str)
 {
@@ -127,15 +108,11 @@ int __weak arch_asym_cpu_priority(int cpu)
 #define capacity_greater(cap1, cap2) ((cap1) * 1024 > (cap2) * 1078)
 
 /*
- * fits_capacity() must ensure that a task will not be 'stuck' on a CPU with
- * lower capacity for too long. This the threshold is the util value at which
- * if a task becomes always busy it could miss misfit migration load balance
- * event. So we consider a task is misfit before it reaches this point.
+ * The margin used when comparing utilization with CPU capacity.
+ *
+ * (default: ~20%)
  */
-static inline bool fits_capacity(unsigned long util, int cpu)
-{
-	return util < cpu_rq(cpu)->fits_capacity_threshold;
-}
+#define fits_capacity(cap, max)	((cap) * 1280 < (max) * 1024)
 
 #endif
 
@@ -210,13 +187,11 @@ static struct ctl_table sched_headroom_sysctls[] = {
 	},
 #ifdef CONFIG_JUMP_LABEL
 	{
-	.procname       = "sched_pelt_multiplier",
-	.data           = &sysctl_sched_pelt_multiplier,
-	.maxlen         = sizeof(unsigned int),
-	.mode           = 0644,
-	.proc_handler   = sched_pelt_multiplier_handler,
-	.extra1         = &zero,
-	.extra2         = &n_one,
+		.procname       = "sched_pelt_multiplier",
+		.data           = &sched_pelt_multiplier.key,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = proc_do_static_key,
 	},
 #endif
 	{}
@@ -4895,7 +4870,7 @@ static inline int util_fits_cpu(unsigned long util,
 	/*
 	 * Check if the real util fits without any uclamp boost/cap applied.
 	 */
-	fits = fits_capacity(util, cpu);
+	fits = fits_capacity(util, capacity_of(cpu));
 
 	if (!uclamp_is_used())
 		return fits;
@@ -8223,7 +8198,7 @@ static void select_cpu_candidates(struct sched_domain *sd, cpumask_t *cpus,
 			 */
 			util = uclamp_rq_util_with(cpu_rq(cpu), util, p);
 
-			if (!fits_capacity(util, cpu))
+			if (!fits_capacity(util, cpu_cap))
 				continue;
 
 			/*
@@ -9937,44 +9912,12 @@ static unsigned long scale_rt_capacity(int cpu)
 static void update_cpu_capacity(struct sched_domain *sd, int cpu)
 {
 	unsigned long capacity = scale_rt_capacity(cpu);
-	struct rq *rq = cpu_rq(cpu);
 	struct sched_group *sdg = sd->groups;
-	u64 limit;
 
 	if (!capacity)
 		capacity = 1;
 
-	rq->cpu_capacity = capacity;
-
-	/*
-	 * Calculate the util at which the task must be considered a misfit.
-	 *
-	 * We must ensure that a task experiences the same ramp-up time to
-	 * reach max performance point of the system regardless of the CPU it
-	 * is running on (due to invariance, time will stretch and task will
-	 * take longer to achieve the same util value compared to a task
-	 * running on a big CPU) and a delay in misfit migration which depends
-	 * on TICK doesn't end up hurting it as it can happen after we would
-	 * have crossed this threshold.
-	 *
-	 * To ensure that invariance is taken into account, we don't scale time
-	 * and use it as-is, approximate_util_avg() will then let us know the
-	 * our threshold.
-	 *
-	 * Multiply approximate runtime of dynamic capacity by 1024 (the PELT
-	 * period constant) rather than USEC_PER_MSEC (1000) for accurate
-	 * period-to-microsecond conversion. Each iteration of approximate_runtime()
-	 * advances by delta = 1024 PELT units ~ 1024 us.
-	 *
-	 * On very slow or heavily throttled CPUs, the ramp-up time can be shorter
-	 * than one tick interval, which would cause limit to wrap to a huge u64
-	 * value and make fits_capacity_threshold incorrectly equal to
-	 * SCHED_CAPACITY_SCALE. So, add a safe subtraction.
-	 */
-	limit = approximate_runtime(capacity) * 1024ULL;
-	lsub_positive(&limit, TICK_USEC);	/* sd->balance_interval is more accurate */
-	rq->fits_capacity_threshold = approximate_util_avg(0, limit);
-
+	cpu_rq(cpu)->cpu_capacity = capacity;
 	sdg->sgc->capacity = capacity;
 	sdg->sgc->min_capacity = capacity;
 	sdg->sgc->max_capacity = capacity;

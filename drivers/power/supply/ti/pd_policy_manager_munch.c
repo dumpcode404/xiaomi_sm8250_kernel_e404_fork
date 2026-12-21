@@ -3,6 +3,7 @@
 
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/jiffies.h>
 #include <linux/string.h>
 #include <linux/power_supply.h>
 #include <linux/delay.h>
@@ -362,6 +363,19 @@ static bool pd_disable_cp_by_jeita_status(struct usbpd_pm *pdpm)
 /* get bq27z561 fastcharge mode to enable or disabled */
 static bool pd_get_bms_digest_verified(struct usbpd_pm *pdpm)
 {
+	union power_supply_propval pval;
+	int rc;
+
+	if (!pdpm->bms_psy)
+		return false;
+
+	rc = power_supply_get_property(pdpm->bms_psy,
+				POWER_SUPPLY_PROP_AUTHENTIC, &pval);
+	if (rc < 0) {
+		pr_info("Couldn't read battery authentication: %d\n", rc);
+		return false;
+	}
+
 	return true;
 
 }
@@ -770,29 +784,42 @@ static int usbpd_pm_enable_cp(struct usbpd_pm *pdpm, bool enable)
 	return ret;
 }
 
-static int usbpd_pm_check_cp_bus_ovp(struct usbpd_pm *pdpm, bool enable)
+static int usbpd_pm_set_bus_ovp(struct power_supply *psy)
+{
+	const enum power_supply_property prop =
+		POWER_SUPPLY_PROP_TI_SET_BUS_PROTECTION_FOR_PD;
+	union power_supply_propval val = { .intval = 1 };
+	int ret;
+
+	/* LN8000 shares the supply names but has no PD OVP command. */
+	ret = power_supply_property_is_writeable(psy, prop);
+	if (ret <= 0)
+		return ret;
+
+	ret = power_supply_set_property(psy, prop, &val);
+	msleep(10);
+	return ret;
+}
+
+static int usbpd_pm_check_cp_bus_ovp(struct usbpd_pm *pdpm)
 {
 	int ret;
-	union power_supply_propval val = {0,};
 
-	usbpd_check_cp_sec_psy(pdpm);
 	usbpd_check_cp_psy(pdpm);
-
-	if (!pdpm->cp_sec_psy && !pdpm->cp_sec_psy)
+	if (!pdpm->cp_psy)
 		return -ENODEV;
 
-	val.intval = enable;
-	ret = power_supply_set_property(pdpm->cp_sec_psy,
-			POWER_SUPPLY_PROP_TI_SET_BUS_PROTECTION_FOR_PD, &val);
+	if (pdpm->cp_sec_enable) {
+		usbpd_check_cp_sec_psy(pdpm);
+		if (!pdpm->cp_sec_psy)
+			return -ENODEV;
 
-	msleep(10);
+		ret = usbpd_pm_set_bus_ovp(pdpm->cp_sec_psy);
+		if (ret < 0)
+			return ret;
+	}
 
-	ret = power_supply_set_property(pdpm->cp_psy,
-			POWER_SUPPLY_PROP_TI_SET_BUS_PROTECTION_FOR_PD, &val);
-
-	msleep(10);
-
-	return ret;
+	return usbpd_pm_set_bus_ovp(pdpm->cp_psy);
 }
 
 static int usbpd_pm_enable_cp_sec(struct usbpd_pm *pdpm, bool enable)
@@ -1485,6 +1512,7 @@ static int usbpd_pm_fc2_charge_algo(struct usbpd_pm *pdpm)
 
 	pd_get_batt_current_thermal_level(pdpm, &thermal_level);
 	pdpm->is_temp_out_fc2_range = pd_disable_cp_by_jeita_status(pdpm);
+	pr_debug("is_temp_out_fc2_range:%d\n", pdpm->is_temp_out_fc2_range);
 
 	if (pdpm->pd_active == POWER_SUPPLY_PPS_NON_VERIFIED &&
 		pdpm->cp.ibat_curr > MAX_UNSUPPORT_PPS_CURRENT_MA) {
@@ -1498,7 +1526,7 @@ static int usbpd_pm_fc2_charge_algo(struct usbpd_pm *pdpm)
 	pd_log_count_poussin++;
 	if (pd_log_count_poussin >= 15) {
 		pd_log_count_poussin = 0;
-		pr_debug("michglog:batt[%d-%d-%d-%d-%d-%d],bus[%d-%d-%d-%d-%d-%d-%d],chgmode[%d-%d-%d-%d-%d-%d],therm[%d-%d-%d-%d-%d], \
+		pr_debug("michglog:batt[%d-%d-%d-%d-%d-%d],bus[%d-%d-%d-%d-%d-%d-%d],chgmode[%d-%d-%d-%d],therm[%d-%d-%d-%d-%d], \
 reg[%d-%d-%d-%d-%d],step[%d-%d-%d-%d-%d-%d-%d-%d],pmconfig[%d-%d-%d,%d-%d-%d-%d][%d-%d-%d-%d-%d]\n",
 		pdpm->cp.batt_pres, pdpm->cp.bms_batt_temp, capacity, pdpm->cp.bms_vbat_mv, pdpm->cp.vbat_volt, pdpm->cp.ibat_curr,
 		pdpm->cp.vbus_pres, pdpm->request_voltage, pdpm->cp.vbus_volt, ibus_total, pdpm->cp.ibus_curr, pdpm->cp_sec.ibus_curr, ibus_limit, \
@@ -1542,11 +1570,13 @@ reg[%d-%d-%d-%d-%d],step[%d-%d-%d-%d-%d-%d-%d-%d],pmconfig[%d-%d-%d,%d-%d-%d-%d]
 	} else if (unsupport_pps_status) {
 		pr_debug("unsupport pps charger.\n");
 		return PM_ALGO_RET_UNSUPPORT_PPSTA;
-	} else if (pdpm->sw.night_charging) {
-		pr_debug("night charging enabled[%d]\n", pdpm->sw.night_charging);
-		return PM_ALGO_RET_NIGHT_CHARGING;
 	} else if (pm_config.cp_sec_enable) {
 		pdpm->master_ibus_below_critical_low_count = 0;
+	}
+
+	if (pdpm->sw.night_charging) {
+		pr_debug("night charging enabled[%d]\n", pdpm->sw.night_charging);
+		return PM_ALGO_RET_NIGHT_CHARGING;
 	}
 
 	if (pdpm->cp.bms_vbat_mv > pm_config.bat_volt_lp_lmt - TAPER_VOL_HYS
@@ -1667,6 +1697,18 @@ static void usbpd_pm_move_state(struct usbpd_pm *pdpm, enum pm_state state)
 	pdpm->state = state;
 }
 
+/* Keep the switching charger available while a failing PPS path settles. */
+static bool usbpd_pm_cp_cooling_down(struct usbpd_pm *pdpm)
+{
+	unsigned long delay;
+
+	if (pdpm->cp_failures < 2)
+		return false;
+
+	delay = pdpm->cp_failures == 2 ? 5 * HZ : 30 * HZ;
+	return time_before(jiffies, pdpm->last_cp_failure + delay);
+}
+
 static void usbpd_pm_check_charge_pump_model_name(struct usbpd_pm *pdpm)
 {
 	union power_supply_propval val = {0,};
@@ -1709,6 +1751,8 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 	case PD_PM_STATE_ENTRY:
 		stop_sw = false;
 		recover = false;
+		if (usbpd_pm_cp_cooling_down(pdpm))
+			break;
 		chg_mode = 0;
 		pdpm->cp.sc8551_charge_mode = usbpd_pm_check_cp_charge_mode(pdpm);
 		usbpd_pm_check_night_charging_enabled(pdpm);
@@ -1717,10 +1761,15 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 		pd_get_batt_current_thermal_level(pdpm, &thermal_level);
 		pdpm->is_temp_out_fc2_range = pd_disable_cp_by_jeita_status(pdpm);
 		usbpd_pm_check_sec_batt_present(pdpm);
-		pr_debug("is_temp_out_fc2_range:%d\n", pdpm->is_temp_out_fc2_range);
+		pr_debug("is_temp_out_fc2_range:%d\n",
+		       pdpm->is_temp_out_fc2_range);
 		pd_get_batt_capacity(pdpm, &capacity);
-		usbpd_pm_check_cp_bus_ovp(pdpm,1);
-		if(pdpm->enable_bypass == 1)
+		ret = usbpd_pm_check_cp_bus_ovp(pdpm);
+		if (ret < 0) {
+			usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_EXIT);
+			break;
+		}
+		if (pdpm->enable_bypass == 1)
 			chg_mode = usbpd_pm_update_cp_charge_mode(pdpm);
 		pr_debug("PD_PM_STATE_ENTRY chgmode: %d\n", chg_mode);
 		effective_fcc_val = usbpd_get_effective_fcc_val(pdpm);
@@ -1966,6 +2015,11 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 				usbpd_pm_switch_cp_charge_mode(pdpm,0);
 				msleep(50);
 			}
+			if (time_after_eq(jiffies, pdpm->last_cp_failure + 60 * HZ))
+				pdpm->cp_failures = 0;
+			if (pdpm->cp_failures < 3)
+				pdpm->cp_failures++;
+			pdpm->last_cp_failure = jiffies;
 			pr_debug("Move to switch charging, will try to recover flash charging:%d\n",
 					ret);
 			recover = true;
@@ -2013,14 +2067,28 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 		break;
 
 	case PD_PM_STATE_FC2_EXIT:
-		/* select default 5V*/
-		if (!pdpm->fc2_exit_flag) {
-			if (pdpm->cp.vbus_volt > 6000) {
-				pdpm->fc2_exit_flag = true;
-				schedule_delayed_work(&pdpm->fc2_exit_work, 0);
-			} else {
-				usbpd_select_pdo(pdpm->pd, 1, 0, 0);
+		/* Remove the pump load before dropping PPS to the 5 V PDO. */
+		if (pm_config.cp_sec_enable && pdpm->cp_sec.charge_enabled) {
+			ret = usbpd_pm_enable_cp_sec(pdpm, false);
+			if (usbpd_pm_check_cp_sec_enabled(pdpm) ||
+			    pdpm->cp_sec.charge_enabled || ret) {
+				pr_err("Cannot confirm secondary pump shutdown\n");
+				recover = false;
 			}
+		}
+		if (pdpm->cp.charge_enabled) {
+			ret = usbpd_pm_enable_cp(pdpm, false);
+			if (usbpd_pm_check_cp_enabled(pdpm) ||
+			    pdpm->cp.charge_enabled || ret) {
+				pr_err("Cannot confirm primary pump shutdown\n");
+				recover = false;
+			}
+		}
+
+		ret = usbpd_select_pdo(pdpm->pd, 1, 0, 0);
+		if (ret < 0) {
+			pr_err("Failed to select fallback PDO: %d\n", ret);
+			recover = false;
 		}
 		pdpm->no_need_en_slave_bq = false;
 		pdpm->master_ibus_below_critical_low_count = 0;
@@ -2049,32 +2117,6 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 
 		msleep(50);
 		usbpd_pm_check_sw_enabled(pdpm);
-
-
-#if defined(CONFIG_BQ2597X_CHARGE_PUMP_STANDALONE_MUNCH)
-		if (pm_config.cp_sec_enable && pdpm->cp_sec.charge_enabled) {
-			pr_debug("%s PD_PM_STATE_FC2_EXIT cp_sec close\n", __func__);
-			usbpd_pm_enable_cp_sec(pdpm, false);
-			usbpd_pm_check_cp_sec_enabled(pdpm);
-		}
-
-		if (pdpm->cp.charge_enabled) {
-			pr_debug("%s disable_cp\n", __func__);
-			usbpd_pm_enable_cp(pdpm, false);
-			usbpd_pm_check_cp_enabled(pdpm);
-		}
-#else
-		if (pdpm->cp.charge_enabled) {
-			usbpd_pm_enable_cp(pdpm, false);
-			usbpd_pm_check_cp_enabled(pdpm);
-		}
-
-		if (pm_config.cp_sec_enable && pdpm->cp_sec.charge_enabled) {
-			pr_debug("%s PD_PM_STATE_FC2_EXIT cp_secclose\n", __func__);
-			usbpd_pm_enable_cp_sec(pdpm, false);
-			usbpd_pm_check_cp_sec_enabled(pdpm);
-		}
-#endif
 
 		if (recover)
 			usbpd_pm_move_state(pdpm, PD_PM_STATE_ENTRY);
@@ -2123,6 +2165,7 @@ static void usbpd_pm_disconnect(struct usbpd_pm *pdpm)
 	}
 
 	cancel_delayed_work_sync(&pdpm->pm_work);
+	pdpm->cp_failures = 0;
 
 
 #if defined(CONFIG_BQ2597X_CHARGE_PUMP_STANDALONE_MUNCH)

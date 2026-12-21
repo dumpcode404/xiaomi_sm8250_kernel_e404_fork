@@ -822,6 +822,11 @@ int power_supply_uevent(struct device *dev, struct kobj_uevent_env *env)
 		struct device_attribute *attr;
 		char *line;
 
+		/* Reading this LN8000 command can reinitialize the pump. */
+		if (IS_ENABLED(CONFIG_CHARGER_LN8000_MUNCH) &&
+		    psy->desc->properties[j] == POWER_SUPPLY_PROP_TI_RESET_CHECK)
+			continue;
+
 		attr = &power_supply_attrs[psy->desc->properties[j]];
 
 		ret = power_supply_show_property(dev, attr, prop_buf);

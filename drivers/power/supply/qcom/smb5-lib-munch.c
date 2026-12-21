@@ -45,7 +45,6 @@
 
 bool off_charge_flag;
 static bool first_boot_flag;
-static int bypass_charging = 0;
 
 static void update_sw_icl_max(struct smb_charger *chg, int pst);
 static int smblib_get_prop_typec_mode(struct smb_charger *chg);
@@ -902,6 +901,7 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 	union power_supply_propval pval = {0,};
 	int rc = 0;
 	int termi = -220, batt_temp = 0;
+	bool temp_valid;
 
 	if (!chg->bms_psy)
 		return 0;
@@ -930,19 +930,21 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 		enable = false;
 	}
 
-	/*if temp > 450 or temp < 100 do not set fastcharge flag*/
 	rc = power_supply_get_property(chg->bms_psy,
 				POWER_SUPPLY_PROP_TEMP, &pval);
-	if (rc < 0) {
-		smblib_err(chg, "Couldn't get bms capacity:%d\n", rc);
-		goto set_term;
-	}
-	batt_temp = pval.intval;
-	if (enable && (pval.intval >= chg->chg_warm_threshold  ||
-			pval.intval <= chg->chg_cool_threshold)) {
-		smblib_dbg(chg, PR_MISC, "temp:%d is abort"
-				"do not setfastcharge mode\n", pval.intval);
+	temp_valid = !rc;
+	if (!temp_valid) {
+		smblib_err(chg, "Couldn't get bms temperature:%d\n", rc);
+		/* Keep the non-FFC voltage and current limits on read failure. */
 		enable = false;
+	} else {
+		batt_temp = pval.intval;
+		if (enable && (batt_temp >= chg->chg_warm_threshold ||
+			       batt_temp <= chg->chg_cool_threshold)) {
+			smblib_dbg(chg, PR_MISC, "temp:%d is abort"
+					"do not setfastcharge mode\n", batt_temp);
+			enable = false;
+		}
 	}
 
 	pval.intval = enable;
@@ -972,8 +974,8 @@ int smblib_set_fastcharge_mode(struct smb_charger *chg, bool enable)
 set_term:
 	smb5_config_iterm(chg, termi, 50);
 
-	if (batt_temp < chg->chg_warm_threshold
-			&& batt_temp > chg->chg_cool_threshold) {
+	if (!temp_valid || (batt_temp < chg->chg_warm_threshold &&
+			    batt_temp > chg->chg_cool_threshold)) {
 		rc = vote(chg->fcc_votable, PD_VERIFED_VOTER,
 			!enable, PD_UNVERIFED_CURRENT);
 	}
@@ -2403,13 +2405,8 @@ int smblib_vbus_regulator_is_enabled(struct regulator_dev *rdev)
 int smblib_get_prop_input_suspend(struct smb_charger *chg,
 				  union power_supply_propval *val)
 {
-	if ((get_client_vote(chg->chg_disable_votable, BYPASS_VOTER) == 1)) {
-		val->intval = 1;
-	} else if (bypass_charging) {
-		val->intval = 2;
-	} else {
-		val->intval = 0;
-	}
+	val->intval = (get_client_vote(chg->chg_disable_votable,
+				       BYPASS_VOTER) == 1);
 
 	return 0;
 }
@@ -3190,23 +3187,10 @@ int smblib_set_prop_input_suspend(struct smb_charger *chg,
 		return rc;
 	}
 
-	if (val->intval == 1) {
-          	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 1, 0);
-          	bypass_charging = 0;
-      	} else if (val->intval == 2) {
-          	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
-          	bypass_charging = 1;
-      	} else {
-          	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, 0, 0);
-          	bypass_charging = 0;
-      	}
-
- 	if (rc < 0) {
-  		smblib_err(chg, "Couldn't vote to %d input_suspend rc=%d\n",
-  			val->intval, rc);
-  		return rc;
-  	}
-
+	/* Suspend battery charging without changing thermal policy. */
+	rc = vote(chg->chg_disable_votable, BYPASS_VOTER, !!val->intval, 0);
+	if (rc < 0)
+		return rc;
 	power_supply_changed(chg->batt_psy);
 	return rc;
 }
@@ -3512,10 +3496,10 @@ static int smblib_therm_charging(struct smb_charger *chg)
 {
 	int thermal_icl_ua = 0;
 	int thermal_fcc_ua = 0;
-	int rc;
+	int icl_rc = 0, fcc_rc = 0;
 
 #ifdef CONFIG_D8G_SERVICE
-	if (skip_thermal || bypass_charging)
+	if (skip_thermal)
 		chg->system_temp_level = 0;
 #endif
 
@@ -3530,12 +3514,6 @@ static int smblib_therm_charging(struct smb_charger *chg)
 		thermal_icl_ua = chg->thermal_mitigation_qc2[chg->system_temp_level];
 		break;
 	case POWER_SUPPLY_TYPE_USB_HVDCP_3:
-		if (get_client_vote_locked(chg->usb_icl_votable, THERMAL_DAEMON_VOTER) != 0) {
-			rc = vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, false, 0);
-			if (rc < 0)
-				pr_err("Couldn't disable USB thermal ICL vote rc=%d\n", rc);
-		}
-
 		if (chg->use_bq_pump) {
 			if (chg->is_qc_class_a)
 				thermal_fcc_ua =
@@ -3555,11 +3533,16 @@ static int smblib_therm_charging(struct smb_charger *chg)
 		break;
 	case POWER_SUPPLY_TYPE_USB_PD:
 		if (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE) {
+			if (!chg->thermal_fcc_pps_cp)
+				return -EINVAL;
 			if (chg->pps_thermal_level < 0)
 				chg->pps_thermal_level = chg->system_temp_level;
 			thermal_fcc_ua =
 				chg->thermal_fcc_pps_cp[chg->pps_thermal_level];
 		} else {
+			if (!chg->thermal_mitigation_icl ||
+			    !chg->thermal_mitigation_pd_base)
+				return -EINVAL;
 			thermal_icl_ua =
 				chg->thermal_mitigation_icl[chg->system_temp_level];
 			thermal_fcc_ua =
@@ -3575,35 +3558,31 @@ static int smblib_therm_charging(struct smb_charger *chg)
 
 	pr_info("###thermal_icl_ua is %d, chg->system_temp_level: %d, thermal_fcc_ua is %d, charger type = %d\n",
 				thermal_icl_ua, chg->system_temp_level, thermal_fcc_ua, chg->real_charger_type);
-	if (chg->system_temp_level == 0) {
-		/* if therm_lvl_sel is 0, clear thermal voter */
-		rc = vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, false, 0);
-		if (rc < 0)
-			pr_err("Couldn't disable USB thermal ICL vote rc=%d\n",
-				rc);
-		rc = vote(chg->fcc_votable, THERMAL_DAEMON_VOTER, false, 0);
-		if (rc < 0)
-			pr_err("Couldn't disable USB thermal ICL vote rc=%d\n",
-				rc);
-	} else {
-		pr_info("thermal_icl_ua is %d, chg->system_temp_level: %d, thermal_fcc_ua is %d, charger type = %d\n",
-				thermal_icl_ua, chg->system_temp_level, thermal_fcc_ua, chg->real_charger_type);
-		if (thermal_icl_ua > 0) {
-			rc = vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, true,
-					thermal_icl_ua);
-			if (rc < 0)
-				pr_err("Couldn't enable USB thermal ICL vote rc=%d\n",
-					rc);
-		}
-		if (thermal_fcc_ua > 0) {
-			rc = vote(chg->fcc_votable, THERMAL_DAEMON_VOTER, true,
-					thermal_fcc_ua);
-			if (rc < 0)
-				pr_err("Couldn't enable USB thermal ICL vote rc=%d\n",
-						rc);
-		}
+	if (!chg->system_temp_level) {
+		thermal_icl_ua = 0;
+		thermal_fcc_ua = 0;
+	} else if (thermal_icl_ua <= 0 && thermal_fcc_ua <= 0) {
+		return -EINVAL;
 	}
-	return rc;
+
+	/* Apply replacement limits before withdrawing obsolete votes. */
+	if (thermal_icl_ua > 0)
+		icl_rc = vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER,
+			      true, thermal_icl_ua);
+	if (thermal_fcc_ua > 0)
+		fcc_rc = vote(chg->fcc_votable, THERMAL_DAEMON_VOTER,
+			      true, thermal_fcc_ua);
+
+	if (!thermal_icl_ua && !fcc_rc)
+		icl_rc = vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER,
+			      false, 0);
+	if (!thermal_fcc_ua && (!thermal_icl_ua || !icl_rc))
+		fcc_rc = vote(chg->fcc_votable, THERMAL_DAEMON_VOTER,
+			      false, 0);
+	if (icl_rc || fcc_rc)
+		smblib_err(chg, "Thermal votes failed: ICL=%d FCC=%d\n",
+			   icl_rc, fcc_rc);
+	return icl_rc ?: fcc_rc;
 }
 
 static void smblib_thermal_setting_work(struct work_struct *work)
@@ -3611,8 +3590,9 @@ static void smblib_thermal_setting_work(struct work_struct *work)
 	struct smb_charger *chg = container_of(work, struct smb_charger,
 			thermal_setting_work.work);
 
-	if (bypass_charging)
-		chg->pps_thermal_level = 0;
+	if (chg->pd_active != POWER_SUPPLY_PD_PPS_ACTIVE ||
+	    chg->pps_thermal_level < 0)
+		return;
 
 	if (chg->pps_thermal_level > chg->system_temp_level) {
 		if (chg->pps_thermal_level - chg->system_temp_level >= 2)
@@ -3675,9 +3655,6 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 
 	vote(chg->chg_disable_votable, THERMAL_DAEMON_VOTER, false, 0);
 #endif
-
-	if (bypass_charging)
-		chg->system_temp_level = 0;
 
 	if (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE)
 		schedule_delayed_work(&chg->thermal_setting_work, 3 * HZ);
@@ -7083,6 +7060,10 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 		return 0;
 
 	chg->pd_active = val->intval;
+	if (chg->pd_active != POWER_SUPPLY_PD_PPS_ACTIVE) {
+		cancel_delayed_work_sync(&chg->thermal_setting_work);
+		chg->pps_thermal_level = -EINVAL;
+	}
 
 	smblib_apsd_enable(chg, !chg->pd_active);
 
@@ -7138,7 +7119,6 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 			schedule_delayed_work(&chg->six_pin_batt_step_chg_work,
 					msecs_to_jiffies(STEP_CHG_DELAYED_START_MS));
 		}
-		smblib_therm_charging(chg);
 	} else {
 		vote(chg->usb_icl_votable, PD_VOTER, false, 0);
 		vote(chg->limited_irq_disable_votable, CHARGER_TYPE_VOTER,
@@ -7169,6 +7149,8 @@ int smblib_set_prop_pd_active(struct smb_charger *chg,
 	}
 
 	smblib_update_usb_type(chg);
+	if (chg->pd_active)
+		smblib_therm_charging(chg);
 
 	if (chg->real_charger_type == POWER_SUPPLY_TYPE_USB &&
 			!chg->ok_to_pd) {
@@ -9301,13 +9283,10 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 	switch (pst) {
 	case POWER_SUPPLY_TYPE_USB:
 		smblib_get_prop_usb_present(chg, &val);
-		/*
-		 * USB_PSY will vote to increase the current to 500/900mA once
-		 * enumeration is done.
-		 */
-		if (!is_client_vote_enabled(chg->usb_icl_votable,
-						USB_PSY_VOTER)) {
-			vote(chg->usb_icl_votable, USB_PSY_VOTER, true, SDP_CURRENT_UA);
+		if (get_client_vote(chg->usb_icl_votable,
+				USB_PSY_VOTER) < SDP_CURRENT_UA) {
+			vote(chg->usb_icl_votable, USB_PSY_VOTER, true,
+					SDP_CURRENT_UA);
 			vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, false, 0);
 		} else if ((chg->typec_mode == POWER_SUPPLY_TYPEC_NONE)
 				&& (val.intval == 1))
@@ -10065,7 +10044,14 @@ static void typec_src_removal(struct smb_charger *chg)
 	chg->high_vbus_detected = false;
 	chg->recheck_charger = false;
 	chg->snk_debug_acc_detected = false;
+	cancel_delayed_work_sync(&chg->thermal_setting_work);
 	chg->pps_thermal_level = -EINVAL;
+	/* Wireless charging shares the thermal daemon votes. */
+	if (!chg->power_good_en && !chg->pr_swap_in_progress &&
+	    !chg->fake_plug_out) {
+		vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, false, 0);
+		vote(chg->fcc_votable, THERMAL_DAEMON_VOTER, false, 0);
+	}
 	chg->qc2_unsupported = false;
 	chg->cc_un_compliant_detected = false;
 	chg->report_input_absent = false;
@@ -12860,6 +12846,7 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->clean_cp_to_sw_work);
 
 		power_supply_unreg_notifier(&chg->nb);
+		cancel_delayed_work_sync(&chg->thermal_setting_work);
 		smblib_destroy_votables(chg);
 		qcom_step_chg_deinit();
 		qcom_batt_deinit();

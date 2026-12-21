@@ -1535,16 +1535,13 @@ static int smb5_usb_get_prop(struct power_supply *psy,
 		val->intval = get_client_vote(chg->usb_icl_votable, PD_VOTER);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		if (smblib_get_fastcharge_mode(chg))
-#if IS_ENABLED(CONFIG_BOARD_CAS)
-			val->intval = 12000000;
-#elif IS_ENABLED(CONFIG_BOARD_CMI)
-			val->intval = 10000000;
-#else
-			val->intval = 6000000;
-#endif
-		else
-			rc = smblib_get_prop_input_current_max(chg, val);
+		/* The switching charger may be suspended during direct charging. */
+		if (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE) {
+			val->intval = get_client_vote(chg->usb_icl_votable, PD_VOTER);
+			if (val->intval >= 0)
+				break;
+		}
+		rc = smblib_get_prop_input_current_max(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_TYPE:
 		val->intval = POWER_SUPPLY_TYPE_USB_PD;
@@ -1825,6 +1822,11 @@ static int smb5_usb_set_prop(struct power_supply *psy,
 		smblib_set_prop_usb_voltage_max_limit(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_PD_AUTHENTICATION:
+		/* Accessory probes must not repeatedly reprogram an idle BMS. */
+		if (chg->sink_src_mode == SRC_MODE && !chg->pr_swap_in_progress &&
+		    !val->intval && !chg->pd_verifed && !chg->power_good_en &&
+		    !smblib_get_fastcharge_mode(chg))
+			break;
 		chg->pd_verifed = val->intval;
 		pr_err("set pd_verifed =%d\n", chg->pd_verifed );
 		/*if set pd authentication auto set fastcharge mode*/
@@ -5026,6 +5028,7 @@ static int smb5_probe(struct platform_device *pdev)
 	chg->thermal_fcc_override = 0;
 	chg->pd_disabled = 0;
 	chg->apdo_max = 0;
+	chg->quick_charge_type_info = QUICK_CHARGE_NORMAL;
 	chg->weak_chg_icl_ua = 500000;
 	chg->mode = PARALLEL_MASTER;
 	chg->irq_info = smb5_irqs;
@@ -5262,6 +5265,9 @@ static void smb5_shutdown(struct platform_device *pdev)
 
 	/* disable all interrupts */
 	smb5_disable_interrupts(chg);
+
+	/* Disable the VBUS regulator before switching to sink mode. */
+	smblib_masked_write(chg, DCDC_CMD_OTG_REG, OTG_EN_BIT, 0);
 
 	/* disable the SMB_EN configuration */
 	smblib_masked_write(chg, MISC_SMB_EN_CMD_REG, EN_CP_CMD_BIT, 0);

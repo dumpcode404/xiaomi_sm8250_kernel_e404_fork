@@ -472,6 +472,8 @@ static struct ufs_dev_fix ufs_fixups[] = {
 
 static irqreturn_t ufshcd_intr(int irq, void *__hba);
 static irqreturn_t ufshcd_tmc_handler(struct ufs_hba *hba);
+static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
+					unsigned long completed_reqs);
 static void ufshcd_async_scan(void *data, async_cookie_t cookie);
 static int ufshcd_reset_and_restore(struct ufs_hba *hba);
 static int ufshcd_eh_host_reset_handler(struct scsi_cmnd *cmd);
@@ -522,7 +524,7 @@ static void *gov_data;
 
 static inline bool ufshcd_valid_tag(struct ufs_hba *hba, int tag)
 {
-	return tag >= 0 && tag < hba->nutrs;
+	return tag >= 0 && tag < hba->host->can_queue;
 }
 
 static inline void ufshcd_enable_irq(struct ufs_hba *hba)
@@ -644,9 +646,8 @@ static void ufshcd_add_tm_upiu_trace(struct ufs_hba *hba, unsigned int tag,
 {
 	struct utp_task_req_desc *descp;
 	struct utp_upiu_task_req *task_req;
-	int off = (int)tag - hba->nutrs;
 
-	descp = &hba->utmrdl_base_addr[off];
+	descp = &hba->utmrdl_base_addr[tag];
 	task_req = (struct utp_upiu_task_req *)descp->task_req_upiu;
 	trace_ufshcd_upiu(dev_name(hba->dev), str, &task_req->header,
 			&task_req->input_param1);
@@ -1595,7 +1596,8 @@ int ufshcd_wait_for_doorbell_clr(struct ufs_hba *hba,
 		}
 
 		spin_unlock_irqrestore(hba->host->host_lock, flags);
-		schedule();
+		/* Keep clock scaling responsive without polling as TASK_RUNNING. */
+		usleep_range(100, 200);
 		if (ktime_to_us(ktime_sub(ktime_get(), start)) >
 		    wait_timeout_us) {
 			timeout = true;
@@ -3740,16 +3742,16 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	if (!cmd || !cmd->request || !hba)
 		return -EINVAL;
 
+	/* Only the driver tag, not the scheduler tag, indexes the LRB. */
+	tag = cmd->request->tag;
+	if (WARN_ON_ONCE(!ufshcd_valid_tag(hba, tag))) {
+		set_host_byte(cmd, DID_ERROR);
+		cmd->scsi_done(cmd);
+		return 0;
+	}
+
 	/* Wake the CPU managing the IRQ as soon as possible */
 	ufshcd_pm_qos_get(hba);
-
-	tag = cmd->request->tag;
-	if (!ufshcd_valid_tag(hba, tag)) {
-		dev_err(hba->dev,
-			"%s: invalid command tag %d: cmd=0x%pK, cmd->request=0x%pK\n",
-			__func__, tag, cmd, cmd->request);
-		BUG_ON(1);
-	}
 
 	err = ufshcd_get_read_lock(hba, cmd->device->lun);
 	if (unlikely(err < 0)) {
@@ -3810,7 +3812,7 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 
 	hba->req_abort_count = 0;
 
-	/* acquire the tag to make sure device cmds don't use it */
+	/* Track activity for clock gating and exclude legacy dev cmds. */
 	if (test_and_set_bit_lock(tag, &hba->lrb_in_use)) {
 		/*
 		 * Dev manage command in progress, requeue the command.
@@ -4051,15 +4053,14 @@ static int ufshcd_wait_for_dev_cmd(struct ufs_hba *hba,
 		err = -ETIMEDOUT;
 		dev_dbg(hba->dev, "%s: dev_cmd request timedout, tag %d\n",
 			__func__, lrbp->task_tag);
-		if (!ufshcd_clear_cmd(hba, lrbp->task_tag))
-			/* successfully cleared the command, retry if needed */
+		if (!ufshcd_clear_cmd(hba, lrbp->task_tag)) {
+			/* The IRQ may already have accounted for this command. */
+			spin_lock_irqsave(hba->host->host_lock, flags);
+			if (test_bit(lrbp->task_tag, &hba->outstanding_reqs))
+				__ufshcd_transfer_req_compl(hba, BIT(lrbp->task_tag));
+			spin_unlock_irqrestore(hba->host->host_lock, flags);
 			err = -EAGAIN;
-		/*
-		 * in case of an error, after clearing the doorbell,
-		 * we also need to clear the outstanding_request
-		 * field in hba
-		 */
-		ufshcd_outstanding_req_clear(hba, lrbp->task_tag);
+		}
 	}
 
 	if (err)
@@ -4136,12 +4137,20 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 		has_read_lock = true;
 	}
 
-	/*
-	 * Get free slot, sleep if slots are unavailable.
-	 * Even though we use wait_event() which sleeps indefinitely,
-	 * the maximum wait time is bounded by SCSI request timeout.
-	 */
-	wait_event(hba->dev_cmd.tag_wq, ufshcd_get_dev_cmd_tag(hba, &tag));
+	lockdep_assert_held(&hba->dev_cmd.lock);
+	/* A late completion must never signal a subsequent command's waiter. */
+	if (smp_load_acquire(&hba->dev_cmd.stalled)) {
+		err = -EBUSY;
+		goto out_unlock;
+	}
+	if (shost_use_blk_mq(hba->host)) {
+		/* The mutex serializes use of the slot outside the tag set. */
+		tag = hba->nutrs - 1;
+		set_bit(tag, &hba->lrb_in_use);
+	} else {
+		wait_event(hba->dev_cmd.tag_wq,
+			   ufshcd_get_dev_cmd_tag(hba, &tag));
+	}
 
 	init_completion(&wait);
 	lrbp = &hba->lrb[tag];
@@ -4150,14 +4159,15 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 	if (unlikely(err))
 		goto out_put_tag;
 
-	hba->dev_cmd.complete = &wait;
-
 	ufshcd_add_query_upiu_trace(hba, tag, "query_send");
 	/* Make sure descriptors are ready before ringing the doorbell */
 	wmb();
 	spin_lock_irqsave(hba->host->host_lock, flags);
+	hba->dev_cmd.complete = &wait;
 	ufshcd_vops_setup_xfer_req(hba, tag, (lrbp->cmd ? true : false));
 	err = ufshcd_send_command(hba, tag);
+	if (err)
+		hba->dev_cmd.complete = NULL;
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 	if (err) {
 		dev_err(hba->dev, "%s: failed sending command, %d\n",
@@ -4170,8 +4180,29 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 			err ? "query_complete_err" : "query_complete");
 
 out_put_tag:
+	if (err == -ETIMEDOUT) {
+		spin_lock_irqsave(hba->host->host_lock, flags);
+		if (test_bit(tag, &hba->outstanding_reqs)) {
+			/* Leave the slot to the completion or reset path. */
+			WRITE_ONCE(hba->dev_cmd.stalled, BIT(tag));
+			if (hba->ufshcd_state == UFSHCD_STATE_OPERATIONAL &&
+			    !ufshcd_eh_in_progress(hba) &&
+			    !hba->pm_op_in_progress && !oops_in_progress &&
+			    !ufshcd_is_shutdown_ongoing(hba) &&
+			    hba->sdev_ufs_device) {
+				hba->force_host_reset = true;
+				ufshcd_set_eh_in_progress(hba);
+				hba->ufshcd_state = UFSHCD_STATE_EH_SCHEDULED;
+				queue_work(hba->recovery_wq, &hba->eh_work);
+			}
+			spin_unlock_irqrestore(hba->host->host_lock, flags);
+			goto out_unlock;
+		}
+		spin_unlock_irqrestore(hba->host->host_lock, flags);
+	}
 	ufshcd_put_dev_cmd_tag(hba, tag);
 	wake_up(&hba->dev_cmd.tag_wq);
+out_unlock:
 	if (has_read_lock)
 		up_read(&hba->lock);
 	return err;
@@ -6133,7 +6164,7 @@ static void ufshcd_set_queue_depth(struct scsi_device *sdev)
 
 	hba = shost_priv(sdev->host);
 
-	lun_qdepth = hba->nutrs;
+	lun_qdepth = sdev->host->can_queue;
 	ret = ufshcd_read_unit_desc_param(hba,
 			  ufshcd_scsi_to_upiu_lun(sdev->lun),
 			  UNIT_DESC_PARAM_LU_Q_DEPTH,
@@ -6143,11 +6174,8 @@ static void ufshcd_set_queue_depth(struct scsi_device *sdev)
 	/* Some WLUN doesn't support unit descriptor */
 	if (ret == -EOPNOTSUPP)
 		lun_qdepth = 1;
-	else if (!lun_qdepth)
-		/* eventually, we can figure out the real queue depth */
-		lun_qdepth = hba->nutrs;
-	else
-		lun_qdepth = min_t(int, lun_qdepth, hba->nutrs);
+	else if (!lun_qdepth || lun_qdepth > sdev->host->can_queue)
+		lun_qdepth = sdev->host->can_queue;
 
 	dev_dbg(hba->dev, "%s: activate tcq with queue depth %d\n",
 			__func__, lun_qdepth);
@@ -6250,11 +6278,7 @@ static int ufshcd_slave_alloc(struct scsi_device *sdev)
  */
 static int ufshcd_change_queue_depth(struct scsi_device *sdev, int depth)
 {
-	struct ufs_hba *hba = shost_priv(sdev->host);
-
-	if (depth > hba->nutrs)
-		depth = hba->nutrs;
-	return scsi_change_queue_depth(sdev, depth);
+	return scsi_change_queue_depth(sdev, min(depth, sdev->host->can_queue));
 }
 
 /**
@@ -6274,8 +6298,11 @@ static int ufshcd_slave_configure(struct scsi_device *sdev)
 		scsi_set_cmd_timeout_override(sdev, hba->scsi_cmd_timeout * HZ);
 	}
 
-	sdev->autosuspend_delay = UFSHCD_AUTO_SUSPEND_DELAY_MS;
-	sdev->use_rpm_auto = 1;
+	/* This block layer only supports disk runtime PM on legacy queues. */
+	if (!shost_use_blk_mq(sdev->host)) {
+		sdev->autosuspend_delay = UFSHCD_AUTO_SUSPEND_DELAY_MS;
+		sdev->use_rpm_auto = 1;
+	}
 
 	ufshcd_crypto_setup_rq_keyslot_manager(hba, q);
 
@@ -6610,8 +6637,15 @@ static void __ufshcd_transfer_req_compl(struct ufs_hba *hba,
 			hba->clk_scaling.active_reqs--;
 	}
 
-	/* clear corresponding bits of completed commands */
-	hba->outstanding_reqs ^= completed_reqs;
+	hba->outstanding_reqs &= ~completed_reqs;
+	if (unlikely(hba->dev_cmd.stalled & completed_reqs)) {
+		ufshcd_put_dev_cmd_tag(hba, __ffs(hba->dev_cmd.stalled));
+		/*
+		 * Publish the tag release before ufshcd_exec_dev_cmd() can
+		 * reuse the descriptor without taking host_lock first.
+		 */
+		smp_store_release(&hba->dev_cmd.stalled, 0);
+	}
 
 	ufshcd_clk_scaling_update_busy(hba);
 
@@ -6710,7 +6744,7 @@ static irqreturn_t ufshcd_transfer_req_compl(struct ufs_hba *hba)
 		ufshcd_reset_intr_aggr(hba);
 
 	tr_doorbell = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
-	completed_reqs = tr_doorbell ^ hba->outstanding_reqs;
+	completed_reqs = hba->outstanding_reqs & ~tr_doorbell;
 
 	if (completed_reqs) {
 		__ufshcd_transfer_req_compl(hba, completed_reqs);
@@ -7410,8 +7444,6 @@ lock_skip_pending_xfer_clear:
 skip_pending_xfer_clear:
 	/* Fatal errors need reset */
 	if (needs_reset) {
-		unsigned long max_doorbells = (1UL << hba->nutrs) - 1;
-
 		if (hba->saved_err & INT_FATAL_ERRORS)
 			ufshcd_update_error_stats(hba,
 						  UFS_ERR_INT_FATAL_ERRORS);
@@ -7433,7 +7465,8 @@ skip_pending_xfer_clear:
 		 * If there is no slot empty at this moment then free up last
 		 * slot forcefully.
 		 */
-		if (hba->outstanding_reqs == max_doorbells)
+		if (!shost_use_blk_mq(hba->host) && !hba->dev_cmd.stalled &&
+		    hba->outstanding_reqs == GENMASK(hba->nutrs - 1, 0))
 			__ufshcd_transfer_req_compl(hba,
 						    (1UL << (hba->nutrs - 1)));
 
@@ -7838,7 +7871,6 @@ static int ufshcd_issue_tm_cmd(struct ufs_hba *hba, int lun_id, int task_id,
 	unsigned long flags;
 	int free_slot;
 	int err;
-	int task_tag;
 
 	host = hba->host;
 
@@ -7863,10 +7895,9 @@ static int ufshcd_issue_tm_cmd(struct ufs_hba *hba, int lun_id, int task_id,
 	/* Configure task request UPIU */
 	task_req_upiup =
 		(struct utp_upiu_task_req *) task_req_descp->task_req_upiu;
-	task_tag = hba->nutrs + free_slot;
 	task_req_upiup->header.dword_0 =
 		UPIU_HEADER_DWORD(UPIU_TRANSACTION_TASK_REQ, 0,
-					      lun_id, task_tag);
+				  lun_id, free_slot);
 	task_req_upiup->header.dword_1 =
 		UPIU_HEADER_DWORD(0, tm_function, 0, 0);
 	/*
@@ -7890,14 +7921,14 @@ static int ufshcd_issue_tm_cmd(struct ufs_hba *hba, int lun_id, int task_id,
 
 	spin_unlock_irqrestore(host->host_lock, flags);
 
-	ufshcd_add_tm_upiu_trace(hba, task_tag, "tm_send");
+	ufshcd_add_tm_upiu_trace(hba, free_slot, "tm_send");
 
 	/* wait until the task management command is completed */
 	err = wait_event_timeout(hba->tm_wq,
 			test_bit(free_slot, &hba->tm_condition),
 			msecs_to_jiffies(TM_CMD_TIMEOUT));
 	if (!err) {
-		ufshcd_add_tm_upiu_trace(hba, task_tag, "tm_complete_err");
+		ufshcd_add_tm_upiu_trace(hba, free_slot, "tm_complete_err");
 		dev_err(hba->dev, "%s: task management cmd 0x%.2x timed-out\n",
 				__func__, tm_function);
 		if (ufshcd_clear_tm_cmd(hba, free_slot))
@@ -7909,7 +7940,7 @@ static int ufshcd_issue_tm_cmd(struct ufs_hba *hba, int lun_id, int task_id,
 		err = -ETIMEDOUT;
 	} else {
 		err = ufshcd_task_req_compl(hba, free_slot, tm_response);
-		ufshcd_add_tm_upiu_trace(hba, task_tag, "tm_complete");
+		ufshcd_add_tm_upiu_trace(hba, free_slot, "tm_complete");
 	}
 
 	clear_bit(free_slot, &hba->tm_condition);
@@ -7999,7 +8030,7 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
 	struct Scsi_Host *host;
 	struct ufs_hba *hba;
 	unsigned long flags;
-	unsigned int tag;
+	int tag;
 	int err = 0;
 	int poll_cnt;
 	u8 resp = 0xF;
@@ -8009,23 +8040,12 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
 	host = cmd->device->host;
 	hba = shost_priv(host);
 	tag = cmd->request->tag;
-	if (!ufshcd_valid_tag(hba, tag)) {
-		dev_err(hba->dev,
-			"%s: invalid command tag %d: cmd=0x%pK, cmd->request=0x%pK\n",
-			__func__, tag, cmd, cmd->request);
-		BUG_ON(1);
-	}
+	if (WARN_ON_ONCE(!ufshcd_valid_tag(hba, tag)))
+		return FAILED;
 
 	lrbp = &hba->lrb[tag];
 
 	ufshcd_update_error_stats(hba, UFS_ERR_TASK_ABORT);
-
-	if (!ufshcd_valid_tag(hba, tag)) {
-		dev_err(hba->dev,
-			"%s: invalid command tag %d: cmd=0x%pK, cmd->request=0x%pK\n",
-			__func__, tag, cmd, cmd->request);
-		BUG_ON(1);
-	}
 
 	/*
 	 * Task abort to the device W-LUN is illegal. When this command
@@ -10241,7 +10261,8 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 out:
 	scsi_device_put(sdp);
 	hba->host->eh_noresume = 0;
-	return ret;
+	/* PM callbacks must not return a packed SCSI result. */
+	return ret > 0 ? -EIO : ret;
 }
 
 static int ufshcd_link_state_transition(struct ufs_hba *hba,
@@ -10475,10 +10496,6 @@ static int ufshcd_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		goto disable_clks;
 	}
 
-	if ((req_dev_pwr_mode == hba->curr_dev_pwr_mode) &&
-	    (req_link_state == hba->uic_link_state))
-		goto enable_gating;
-
 	/* UFS device & link must be active before we enter in this function */
 	if (!ufshcd_is_ufs_dev_active(hba) || !ufshcd_is_link_active(hba))
 		goto disable_clks;
@@ -10675,26 +10692,16 @@ static int ufshcd_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	if (!ufshcd_is_ufs_dev_active(hba)) {
 		ret = ufshcd_set_dev_pwr_mode(hba, UFS_ACTIVE_PWR_MODE);
 		if (ret) {
-			/*
-			 * In the case of SSU timeout, err_handler must have
-			 * recovered the uic link and dev state to active so
-			 * we can proceed after checking the link and
-			 * dev state.
-			 */
-			if (ufshcd_is_ufs_dev_active(hba) &&
-			    ufshcd_is_link_active(hba))
-				ret = 0;
-
-			else if ((work_pending(&hba->eh_work)) ||
-				ufshcd_eh_in_progress(hba)) {
+			/* Recovery may have finished before SSU returned. */
+			if ((!ufshcd_is_ufs_dev_active(hba) ||
+			     !ufshcd_is_link_active(hba)) &&
+			    (work_pending(&hba->eh_work) ||
+			     ufshcd_eh_in_progress(hba)))
 				flush_work(&hba->eh_work);
-				ret = 0;
-				dev_info(hba->dev, "dev pwr mode=%d, UIC link state=%d\n",
-					hba->curr_dev_pwr_mode,
-					hba->uic_link_state);
-				}
-			if (ret)
+			if (!ufshcd_is_ufs_dev_active(hba) ||
+			    !ufshcd_is_link_active(hba))
 				goto set_old_link_state;
+			ret = 0;
 		}
 	}
 
@@ -10768,7 +10775,9 @@ int ufshcd_system_suspend(struct ufs_hba *hba)
 	if (!hba || !hba->is_powered)
 		return 0;
 
-	if ((ufs_get_pm_lvl_to_dev_pwr_mode(hba->spm_lvl) ==
+	/* Only runtime suspend already holds the references resume drops. */
+	if (pm_runtime_suspended(hba->dev) &&
+	    (ufs_get_pm_lvl_to_dev_pwr_mode(hba->spm_lvl) ==
 	     hba->curr_dev_pwr_mode) &&
 	    (ufs_get_pm_lvl_to_link_pwr_state(hba->spm_lvl) ==
 	     hba->uic_link_state))
@@ -11163,8 +11172,15 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	/* Configure LRB */
 	ufshcd_host_memory_configure(hba);
 
-	host->can_queue = hba->nutrs;
-	host->cmd_per_lun = hba->nutrs;
+	/*
+	 * Keep the last transfer slot available for NOP and QUERY even when
+	 * error recovery owns every SCSI tag. A single-slot controller must
+	 * use the legacy shared-slot protocol instead.
+	 */
+	if (hba->nutrs == 1)
+		host->use_blk_mq = false;
+	host->can_queue = hba->nutrs - (shost_use_blk_mq(host) ? 1 : 0);
+	host->cmd_per_lun = host->can_queue;
 	host->max_id = UFSHCD_MAX_ID;
 	host->max_lun = UFS_MAX_LUNS;
 	host->max_channel = UFSHCD_MAX_CHANNEL;

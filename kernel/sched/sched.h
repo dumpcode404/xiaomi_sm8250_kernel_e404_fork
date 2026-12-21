@@ -328,9 +328,6 @@ struct dl_bw {
 	u64			total_bw;
 };
 
-unsigned long approximate_util_avg(unsigned long util, u64 delta);
-u64 approximate_runtime(unsigned long util);
-
 extern void dl_change_utilization(struct task_struct *p, u64 new_bw);
 extern void init_dl_bw(struct dl_bw *dl_b);
 extern int  sched_dl_global_validate(void);
@@ -1047,7 +1044,6 @@ struct rq {
 	struct sched_domain	*sd;
 
 	unsigned long		cpu_capacity;
-	unsigned long		fits_capacity_threshold;
 
 	struct callback_head	*balance_callback;
 
@@ -1672,7 +1668,6 @@ extern void flush_smp_call_function_from_idle(void);
 static inline void flush_smp_call_function_from_idle(void) { }
 #endif
 
-#include "stats.h"
 #include "autogroup.h"
 
 #ifdef CONFIG_CGROUP_SCHED
@@ -1907,6 +1902,14 @@ extern const u32		sched_prio_to_wmult[40];
 #define ENQUEUE_DELAYED		0x200
 #define ENQUEUE_RQ_SELECTED	0x400
 #define ENQUEUE_QUEUED		0x00000800
+
+/*
+ * stats.h must be included after the {de,en}queue flags above: the
+ * PSI wrappers in stats.h test flags & ENQUEUE_RESTORE/MIGRATED and
+ * DEQUEUE_SAVE/SLEEP. Scarlet includes stats.h near the end of
+ * sched.h for the same reason.
+ */
+#include "stats.h"
 
 #define RETRY_TASK		((void *)-1UL)
 

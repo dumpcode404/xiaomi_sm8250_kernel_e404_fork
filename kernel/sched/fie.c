@@ -3,6 +3,7 @@
  * Copyright (C) 2024-2025 Sultan Alsawaf <sultan@kerneltoast.com>.
  */
 
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/fie.h>
 #include <linux/perf_event.h>
@@ -151,6 +152,9 @@ struct throt_data {
 static DEFINE_PER_CPU_READ_MOSTLY(struct throt_data *, domain_throt_data);
 
 static DEFINE_STATIC_KEY_FALSE(fie_ready);
+static DEFINE_MUTEX(fie_init_lock);
+static bool fie_initialized;
+static bool cpufreq_ready = !IS_ENABLED(CONFIG_ARM_QCOM_CPUFREQ_HW);
 static int cpuhp_state;
 
 enum pmu_events {
@@ -1115,11 +1119,17 @@ static int fie_reboot(struct notifier_block *notifier, unsigned long val,
 	 * it is guaranteed that all hooks which may read PMU registers will
 	 * observe `fie_ready == false`.
 	 */
-	topology_clear_scale_freq_source(SCALE_FREQ_SOURCE_ARCH,
-					 cpu_possible_mask);
-	static_branch_disable(&fie_ready);
-	kick_all_cpus_sync();
-	cpuhp_remove_state_nocalls(cpuhp_state);
+	mutex_lock(&fie_init_lock);
+	fie_initialized = false;
+	if (cpuhp_state > 0) {
+		static_branch_disable(&fie_ready);
+		kick_all_cpus_sync();
+		cpuhp_remove_state_nocalls(cpuhp_state);
+		topology_clear_scale_freq_source(SCALE_FREQ_SOURCE_ARCH,
+						 cpu_possible_mask);
+		cpuhp_state = 0;
+	}
+	mutex_unlock(&fie_init_lock);
 	return NOTIFY_OK;
 }
 
@@ -1129,23 +1139,77 @@ static struct notifier_block fie_reboot_nb = {
 	.priority = INT_MAX
 };
 
-static int __init fie_init(void)
+static void fie_report_sources(void)
 {
-	/* Register the CPU hotplug notifier with calls to all online CPUs */
+	cpumask_t amu = CPU_MASK_NONE, pmu = CPU_MASK_NONE;
+	cpumask_t fallback = CPU_MASK_NONE;
+	int cpu;
+
+	/* Snapshot the online CPUs before sampling can rotate cur_ptr. */
+	cpus_read_lock();
+	for_each_online_cpu(cpu) {
+		if (!per_cpu(cpu_pmu_evs, cpu).cur_ptr[0])
+			cpumask_set_cpu(cpu, &fallback);
+		else if (per_cpu(cpu_has_amu, cpu))
+			cpumask_set_cpu(cpu, &amu);
+		else
+			cpumask_set_cpu(cpu, &pmu);
+	}
+	cpus_read_unlock();
+
+	pr_info("FIE: online CPUs: AMU=[%*pbl] PMU=[%*pbl] fallback=[%*pbl]\n",
+		cpumask_pr_args(&amu), cpumask_pr_args(&pmu),
+		cpumask_pr_args(&fallback));
+}
+
+/* Register after CPUFreq so its policies exist on every hotplug startup. */
+static int fie_start_locked(void)
+{
+	if (!fie_initialized || !cpufreq_ready || cpuhp_state > 0)
+		return 0;
+
 	cpuhp_state = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "fie",
 					fie_cpuhp_up, fie_cpuhp_down);
 	if (cpuhp_state < 0)
 		return cpuhp_state;
 
-	/* Precompute arithmetic to convert between ticks and nanoseconds */
-	calc_cntpct_arith();
-
-	/* Begin updating CPU scheduler statistics from update_rq_clock() */
+	fie_report_sources();
 	static_branch_enable(&fie_ready);
-
-	register_reboot_notifier(&fie_reboot_nb);
-
-	pr_info("FIE: Frequency Invariance Engine initialized\n");
 	return 0;
+}
+
+void fie_cpufreq_ready(bool ready)
+{
+	int ret;
+
+	mutex_lock(&fie_init_lock);
+	cpufreq_ready = ready;
+	if (ready) {
+		ret = fie_start_locked();
+		if (ret)
+			pr_warn("FIE: CPU hotplug registration failed: %d\n", ret);
+	} else if (cpuhp_state > 0) {
+		static_branch_disable(&fie_ready);
+		kick_all_cpus_sync();
+		cpuhp_remove_state(cpuhp_state);
+		cpuhp_state = 0;
+	}
+	mutex_unlock(&fie_init_lock);
+}
+
+static int __init fie_init(void)
+{
+	int ret;
+
+	calc_cntpct_arith();
+	ret = register_reboot_notifier(&fie_reboot_nb);
+	if (ret)
+		return ret;
+
+	mutex_lock(&fie_init_lock);
+	fie_initialized = true;
+	ret = fie_start_locked();
+	mutex_unlock(&fie_init_lock);
+	return ret;
 }
 late_initcall(fie_init);

@@ -2846,6 +2846,12 @@ static int nr_pcp_alloc(struct per_cpu_pages *pcp, struct zone *zone)
 	if (unlikely(high < base_batch))
 		return 1;
 
+	/* Don't carry a burst-sized refill into a depleted zone. */
+	if (unlikely(test_bit(ZONE_BELOW_HIGH, &zone->flags))) {
+		pcp->alloc_factor = 0;
+		return base_batch;
+	}
+
 	/*
 	 * Double the number of pages allocated each time there is subsequent
 	 * allocation of order-0 pages without any freeing.
@@ -2856,7 +2862,7 @@ static int nr_pcp_alloc(struct per_cpu_pages *pcp, struct zone *zone)
 	 * If we had larger pcp->high, we could avoid to allocate from
 	 * zone.
 	 */
-	if (high_min != high_max && !test_bit(ZONE_BELOW_HIGH, &zone->flags))
+	if (high_min != high_max)
 		high = pcp->high = min(high + batch, high_max);
 
 	max_nr_alloc = max(high - pcp->count - base_batch, base_batch);
@@ -5009,6 +5015,13 @@ retry:
 	/* Avoid recursion of direct reclaim */
 	if (current->flags & PF_MEMALLOC)
 		goto nopage;
+
+	/* A reserve retry replaces alloc_flags, including ALLOC_HIGH. */
+	if (!reserve_flags && !(gfp_mask & __GFP_NOMEMALLOC) &&
+	    !(alloc_flags & ALLOC_HIGH) && task_is_critical()) {
+		alloc_flags |= ALLOC_HIGH;
+		goto retry;
+	}
 
 	/* Try direct reclaim and then allocating */
 	if (!used_vmpressure)
@@ -7165,8 +7178,10 @@ static void __meminit pgdat_init_internals(struct pglist_data *pgdat)
 	pgdat_init_kcompactd(pgdat);
 
 	init_waitqueue_head(&pgdat->kswapd_wait);
-	for (hid = 0; hid < MAX_KCOMPRESSD_THREADS; hid++)
+	for (hid = 0; hid < MAX_KCOMPRESSD_THREADS; hid++) {
 		init_waitqueue_head(&pgdat->kcompressd_wait[hid]);
+		spin_lock_init(&pgdat->kcompress_fifo_lock[hid]);
+	}
 	init_waitqueue_head(&pgdat->pfmemalloc_wait);
 
 	pgdat_page_ext_init(pgdat);

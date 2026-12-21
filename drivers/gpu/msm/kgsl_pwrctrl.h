@@ -8,6 +8,7 @@
 
 #include <linux/clk.h>
 #include <linux/pm_qos.h>
+#include <linux/spinlock.h>
 #include <soc/qcom/cx_ipeak.h>
 
 /*****************************************************************************
@@ -76,11 +77,7 @@ struct kgsl_clk_stats {
 struct kgsl_pwr_constraint {
 	unsigned int type;
 	unsigned int sub_type;
-	union {
-		struct {
-			unsigned int level;
-		} pwrlevel;
-	} hint;
+
 	unsigned long expires;
 	uint32_t owner_id;
 };
@@ -158,7 +155,6 @@ struct gpu_cx_ipeak_client {
  * @thermal_cycle - Is thermal cycling enabled
  * @thermal_highlow - flag for switching between high and low frequency
  * @limits - list head for limits
- * @limits_lock - spin lock to protect limits list
  * @sysfs_pwr_limit - pointer to the sysfs limits node
  * @cx_ipeak_pwr_limit - pointer to the cx_ipeak limits node
  * @cooling_pwr_limit - pointer to the cooling framework limits node
@@ -205,6 +201,8 @@ struct kgsl_pwrctrl {
 	struct device *devbw;
 	unsigned int bus_index[KGSL_MAX_PWRLEVELS];
 	uint64_t *bus_ib;
+	/* Context destruction can revoke the vote without device->mutex. */
+	spinlock_t constraint_lock;
 	struct kgsl_pwr_constraint constraint;
 	bool superfast;
 	struct work_struct thermal_cycle_ws;
@@ -213,7 +211,6 @@ struct kgsl_pwrctrl {
 	uint32_t thermal_cycle;
 	uint32_t thermal_highlow;
 	struct list_head limits;
-	spinlock_t limits_lock;
 	struct kgsl_pwr_limit *sysfs_pwr_limit;
 	struct kgsl_pwr_limit *cx_ipeak_pwr_limit;
 	struct kgsl_pwr_limit *cooling_pwr_limit;
@@ -262,6 +259,7 @@ int __must_check kgsl_active_count_get(struct kgsl_device *device);
 void kgsl_active_count_put(struct kgsl_device *device);
 int kgsl_active_count_wait(struct kgsl_device *device, int count);
 void kgsl_pwrctrl_busy_time(struct kgsl_device *device, u64 time, u64 busy);
+void kgsl_pwrctrl_clear_constraint(struct kgsl_device *device, uint32_t id);
 void kgsl_pwrctrl_set_constraint(struct kgsl_device *device,
 			struct kgsl_pwr_constraint *pwrc, uint32_t id);
 int kgsl_pwrctrl_set_default_gpu_pwrlevel(struct kgsl_device *device);

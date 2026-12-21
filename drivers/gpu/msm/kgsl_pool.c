@@ -66,11 +66,11 @@ _kgsl_get_pool_from_order(unsigned int order)
 static void
 _kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 {
-
+	if (pool->allocation_allowed)
+		mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
+				    1 << pool->pool_order);
 	llist_add((struct llist_node *)&p->lru, &pool->page_list);
 	atomic_inc(&pool->page_count);
-	mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
-			    (1 << pool->pool_order));
 }
 
 /* Returns a page from specified pool */
@@ -87,9 +87,10 @@ _kgsl_pool_get_page(struct kgsl_page_pool *pool)
 	if (node) {
 		atomic_dec(&pool->page_count);
 		p = container_of((struct list_head *)node, typeof(*p), lru);
-		mod_node_page_state(page_pgdat(p),
-				    NR_KERNEL_MISC_RECLAIMABLE,
-				    -(1 << pool->pool_order));
+		if (pool->allocation_allowed)
+			mod_node_page_state(page_pgdat(p),
+					    NR_KERNEL_MISC_RECLAIMABLE,
+					    -(1 << pool->pool_order));
 	}
 	return p;
 }
@@ -101,14 +102,16 @@ kgsl_pool_size(struct kgsl_page_pool *pool)
 	return atomic_read(&pool->page_count) * (1 << pool->pool_order);
 }
 
-/* Returns the number of pages in all kgsl page pools */
-static int kgsl_pool_size_total(void)
+static int kgsl_pool_size_total(bool reclaimable_only)
 {
 	int i;
 	int total = 0;
 
-	for (i = 0; i < kgsl_num_pools; i++)
+	for (i = 0; i < kgsl_num_pools; i++) {
+		if (reclaimable_only && !kgsl_pools[i].allocation_allowed)
+			continue;
 		total += kgsl_pool_size(&kgsl_pools[i]);
+	}
 	return total;
 }
 
@@ -175,7 +178,7 @@ kgsl_pool_reduce(unsigned int target_pages, bool exit)
 	struct kgsl_page_pool *pool;
 	unsigned long pcount = 0;
 
-	total_pages = kgsl_pool_size_total();
+	total_pages = kgsl_pool_size_total(!exit);
 
 	for (i = (kgsl_num_pools - 1); i >= 0; i--) {
 		pool = &kgsl_pools[i];
@@ -379,7 +382,7 @@ void kgsl_pool_free_page(struct page *page)
 					-(1 << page_order));
 
 	if (!kgsl_pool_max_pages ||
-			(kgsl_pool_size_total() < kgsl_pool_max_pages)) {
+			(kgsl_pool_size_total(false) < kgsl_pool_max_pages)) {
 		pool = _kgsl_get_pool_from_order(page_order);
 		if (pool && (atomic_read(&pool->page_count) < pool->max_pages)) {
 			_kgsl_pool_add_page(pool, page);
@@ -436,7 +439,7 @@ kgsl_pool_shrink_scan_objects(struct shrinker *shrinker,
 {
 	/* nr represents number of pages to be removed*/
 	int nr = sc->nr_to_scan;
-	int total_pages = kgsl_pool_size_total();
+	int total_pages = kgsl_pool_size_total(true);
 	unsigned long ret;
 
 	/* Target pages represents new  pool size */
@@ -456,8 +459,8 @@ kgsl_pool_shrink_count_objects(struct shrinker *shrinker,
 	/* Trigger mem_workqueue flush to free memory */
 	kgsl_schedule_work(&kgsl_driver.mem_work);
 
-	/* Return total pool size as everything in pool can be freed */
-	return kgsl_pool_size_total();
+	/* Reserved-only pools are drained at driver exit, not by reclaim. */
+	return kgsl_pool_size_total(true);
 }
 
 /* Shrinker callback data*/

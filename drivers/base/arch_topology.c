@@ -133,8 +133,10 @@ void arch_set_freq_scale(const struct cpumask *cpus, unsigned long cur_freq,
 
 	scale = (cur_freq << SCHED_CAPACITY_SHIFT) / max_freq;
 
+	/* Offline CPUs or unavailable counters can leave a mixed policy. */
 	for_each_cpu(i, cpus) {
-		per_cpu(arch_freq_scale, i) = scale;
+		if (!cpumask_test_cpu(i, &scale_freq_counters_mask))
+			WRITE_ONCE(per_cpu(arch_freq_scale, i), scale);
 		per_cpu(max_cpu_freq, i) = max_freq;
 	}
 }

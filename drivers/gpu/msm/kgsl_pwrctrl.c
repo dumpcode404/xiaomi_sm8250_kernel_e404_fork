@@ -453,6 +453,7 @@ static int kgsl_pwrctrl_cx_ipeak_init(struct kgsl_device *device)
 				pwr->cx_ipeak_pwr_limit);
 		if (ret) {
 			kgsl_pwr_limits_del(pwr->cx_ipeak_pwr_limit);
+			pwr->cx_ipeak_pwr_limit = NULL;
 			if (ret != -ENOENT) {
 				dev_err(device->dev,
 					"Failed to register GPU-CX-Ipeak victim\n");
@@ -557,6 +558,7 @@ unsigned int kgsl_pwrctrl_adjust_pwrlevel(struct kgsl_device *device,
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
+	spin_lock(&pwr->constraint_lock);
 	/* If a pwr constraint is expired, remove it */
 	if ((pwr->constraint.type != KGSL_CONSTRAINT_NONE) &&
 		(time_after(jiffies, pwr->constraint.expires))) {
@@ -569,7 +571,10 @@ unsigned int kgsl_pwrctrl_adjust_pwrlevel(struct kgsl_device *device,
 	 * Adjust the power level if required by thermal, max/min,
 	 * constraints, etc
 	 */
-	return _adjust_pwrlevel(pwr, new_level, &pwr->constraint);
+	new_level = _adjust_pwrlevel(pwr, new_level, &pwr->constraint);
+	spin_unlock(&pwr->constraint_lock);
+
+	return new_level;
 }
 
 /**
@@ -685,6 +690,21 @@ void kgsl_pwrctrl_pwrlevel_change(struct kgsl_device *device,
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_pwrlevel_change);
 
+void kgsl_pwrctrl_clear_constraint(struct kgsl_device *device, uint32_t id)
+{
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+
+	spin_lock(&pwr->constraint_lock);
+	if (pwr->constraint.type != KGSL_CONSTRAINT_NONE &&
+	    pwr->constraint.owner_id == id) {
+		trace_kgsl_constraint(device, pwr->constraint.type,
+				      pwr->active_pwrlevel, 0);
+		pwr->constraint.type = KGSL_CONSTRAINT_NONE;
+	}
+	spin_unlock(&pwr->constraint_lock);
+}
+EXPORT_SYMBOL(kgsl_pwrctrl_clear_constraint);
+
 /**
  * kgsl_pwrctrl_set_constraint() - Validate and change enforced constraint
  * @device: Pointer to the kgsl_device struct
@@ -699,33 +719,41 @@ EXPORT_SYMBOL(kgsl_pwrctrl_pwrlevel_change);
 void kgsl_pwrctrl_set_constraint(struct kgsl_device *device,
 			struct kgsl_pwr_constraint *pwrc, uint32_t id)
 {
-	unsigned int constraint;
-	struct kgsl_pwr_constraint *pwrc_old;
+	struct kgsl_pwr_constraint *old;
+	struct kgsl_pwrctrl *pwr;
+	unsigned int level, old_level;
+	unsigned long now;
+	bool renew = false;
 
-	if (device == NULL || pwrc == NULL)
+	if (!device || !pwrc)
 		return;
-	constraint = _adjust_pwrlevel(&device->pwrctrl,
-				device->pwrctrl.active_pwrlevel, pwrc);
-	pwrc_old = &device->pwrctrl.constraint;
 
-	/*
-	 * If a constraint is already set, set a new constraint only
-	 * if it is faster.  If the requested constraint is the same
-	 * as the current one, update ownership and timestamp.
-	 */
-	if ((pwrc_old->type == KGSL_CONSTRAINT_NONE) ||
-		(constraint < pwrc_old->hint.pwrlevel.level)) {
-		pwrc_old->type = pwrc->type;
-		pwrc_old->sub_type = pwrc->sub_type;
-		pwrc_old->hint.pwrlevel.level = constraint;
-		pwrc_old->owner_id = id;
-		pwrc_old->expires = jiffies + device->pwrctrl.interval_timeout;
-		kgsl_pwrctrl_pwrlevel_change(device, constraint);
-	} else if ((pwrc_old->type == pwrc->type) &&
-		(pwrc_old->hint.pwrlevel.level == constraint)) {
-		pwrc_old->owner_id = id;
-		pwrc_old->expires = jiffies + device->pwrctrl.interval_timeout;
+	pwr = &device->pwrctrl;
+	old = &pwr->constraint;
+	level = _adjust_pwrlevel(pwr, pwr->active_pwrlevel, pwrc);
+	spin_lock(&pwr->constraint_lock);
+	now = jiffies;
+	if (old->type != KGSL_CONSTRAINT_NONE &&
+	    !time_after(now, old->expires)) {
+		/* Limits can change or collapse MIN and MAX to one level. */
+		old_level = _adjust_pwrlevel(pwr, pwr->active_pwrlevel, old);
+		renew = old->type == pwrc->type &&
+			old->sub_type == pwrc->sub_type;
+		if (level > old_level || (level == old_level && !renew &&
+					  old->sub_type == KGSL_CONSTRAINT_PWR_MAX)) {
+			spin_unlock(&pwr->constraint_lock);
+			return;
+		}
 	}
+
+	old->type = pwrc->type;
+	old->sub_type = pwrc->sub_type;
+	old->owner_id = id;
+	old->expires = now + pwr->interval_timeout;
+	spin_unlock(&pwr->constraint_lock);
+
+	if (!renew || level != pwr->active_pwrlevel)
+		kgsl_pwrctrl_pwrlevel_change(device, level);
 }
 EXPORT_SYMBOL(kgsl_pwrctrl_set_constraint);
 
@@ -746,16 +774,10 @@ static ssize_t thermal_pwrlevel_store(struct device *dev,
 	if (level > pwr->num_pwrlevels - 2)
 		level = pwr->num_pwrlevels - 2;
 
-	if (kgsl_pwr_limits_set_freq(pwr->sysfs_pwr_limit,
-			pwr->pwrlevels[level].gpu_freq)) {
-		dev_err(device->dev,
-				"Failed to set sysfs thermal limit via limits fw\n");
-		mutex_lock(&device->mutex);
-		pwr->thermal_pwrlevel = level;
-		/* Update the current level using the new limit */
-		kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
-		mutex_unlock(&device->mutex);
-	}
+	ret = kgsl_pwr_limits_set_freq(pwr->sysfs_pwr_limit,
+			pwr->pwrlevels[level].gpu_freq);
+	if (ret)
+		return ret;
 
 	return count;
 }
@@ -2147,6 +2169,7 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	struct device_node *gpubw_dev_node = NULL;
 	struct platform_device *p2dev;
 
+	spin_lock_init(&pwr->constraint_lock);
 	bus_scale_table = kgsl_get_bus_scale_table(device);
 	if (bus_scale_table == NULL)
 		return -EINVAL;
@@ -2299,11 +2322,8 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 	}
 
 	INIT_LIST_HEAD(&pwr->limits);
-	spin_lock_init(&pwr->limits_lock);
-
-	result = kgsl_pwrctrl_cx_ipeak_init(device);
-	if (result)
-		goto error_cleanup_bus_ib;
+	INIT_WORK(&pwr->thermal_cycle_ws, kgsl_thermal_cycle);
+	timer_setup(&pwr->thermal_timer, kgsl_thermal_timer, 0);
 
 	pwr->cooling_pwr_limit = kgsl_pwr_limits_add(KGSL_DEVICE_3D0);
 	if (IS_ERR_OR_NULL(pwr->cooling_pwr_limit)) {
@@ -2313,15 +2333,27 @@ int kgsl_pwrctrl_init(struct kgsl_device *device)
 		goto error_cleanup_bus_ib;
 	}
 
-	INIT_WORK(&pwr->thermal_cycle_ws, kgsl_thermal_cycle);
-	timer_setup(&pwr->thermal_timer, kgsl_thermal_timer, 0);
-
 	pwr->sysfs_pwr_limit = kgsl_pwr_limits_add(KGSL_DEVICE_3D0);
+	if (IS_ERR_OR_NULL(pwr->sysfs_pwr_limit)) {
+		result = pwr->sysfs_pwr_limit ? PTR_ERR(pwr->sysfs_pwr_limit) : -ENODEV;
+		pwr->sysfs_pwr_limit = NULL;
+		goto error_cleanup_cooling;
+	}
+
+	result = kgsl_pwrctrl_cx_ipeak_init(device);
+	if (result)
+		goto error_cleanup_sysfs;
 
 	kgsl_pwrctrl_vbif_init(device);
 
 	return result;
 
+error_cleanup_sysfs:
+	kgsl_pwr_limits_del(pwr->sysfs_pwr_limit);
+	pwr->sysfs_pwr_limit = NULL;
+error_cleanup_cooling:
+	kgsl_pwr_limits_del(pwr->cooling_pwr_limit);
+	pwr->cooling_pwr_limit = NULL;
 error_cleanup_bus_ib:
 	kfree(pwr->bus_ib);
 error_cleanup_pcl:
@@ -2357,11 +2389,13 @@ void kgsl_pwrctrl_close(struct kgsl_device *device)
 
 	pwr->power_flags = 0;
 
-	if (!IS_ERR_OR_NULL(pwr->sysfs_pwr_limit)) {
+	mutex_lock(&device->mutex);
+	if (pwr->sysfs_pwr_limit) {
 		list_del(&pwr->sysfs_pwr_limit->node);
 		kfree(pwr->sysfs_pwr_limit);
 		pwr->sysfs_pwr_limit = NULL;
 	}
+	mutex_unlock(&device->mutex);
 
 	kgsl_pwr_limits_del(pwr->cooling_pwr_limit);
 	pwr->cooling_pwr_limit = NULL;
@@ -3096,15 +3130,15 @@ static void _update_limits(struct kgsl_pwr_limit *limit, unsigned int reason,
 	struct kgsl_pwr_limit *temp_limit;
 	unsigned int max_level = 0;
 
-	spin_lock(&pwr->limits_lock);
+	/* Serialize the limit requests and the resulting clock change. */
+	mutex_lock(&device->mutex);
 	switch (reason) {
 	case KGSL_PWR_ADD_LIMIT:
 		list_add(&limit->node, &pwr->limits);
 		break;
 	case KGSL_PWR_DEL_LIMIT:
 		list_del(&limit->node);
-		if (list_empty(&pwr->limits))
-			goto done;
+
 		break;
 	case KGSL_PWR_SET_LIMIT:
 		limit->level = level;
@@ -3117,10 +3151,6 @@ static void _update_limits(struct kgsl_pwr_limit *limit, unsigned int reason,
 		max_level = max_t(unsigned int, max_level, temp_limit->level);
 	}
 
-done:
-	spin_unlock(&pwr->limits_lock);
-
-	mutex_lock(&device->mutex);
 	pwr->thermal_pwrlevel = max_level;
 	kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
 	mutex_unlock(&device->mutex);
