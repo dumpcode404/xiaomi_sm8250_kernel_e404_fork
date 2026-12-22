@@ -113,6 +113,25 @@ void show_swap_cache_info(void)
  * add_to_swap_cache resembles add_to_page_cache_locked on swapper_space,
  * but sets SwapCache flag and private instead of mapping and index.
  */
+/*
+ * Lruvec to charge NR_SWAPCACHE accounting against. Pages entering the
+ * swapcache from __read_swap_cache_async() are not charged to a memcg
+ * yet (page_memcg() is NULL there; charging happens later in the fault
+ * path), and mem_cgroup_lruvec(pgdat, NULL) returns the raw node lruvec,
+ * which is not embedded in a mem_cgroup_per_node and must never be
+ * passed to __mod_lruvec_state(). Fall back to the root memcg's
+ * per-node lruvec for such pages; the node counter stays balanced
+ * either way because __mod_lruvec_state() also updates it.
+ */
+static struct lruvec *swapcache_lruvec(struct folio *folio)
+{
+	struct mem_cgroup *memcg = page_memcg(&folio->page);
+
+	if (!memcg)
+		memcg = root_mem_cgroup;
+	return mem_cgroup_lruvec(page_pgdat(&folio->page), memcg);
+}
+
 static int __add_to_swap_cache(struct folio *folio, swp_entry_t entry,
 				    gfp_t gfp, void **shadowp)
 {
@@ -150,9 +169,7 @@ static int __add_to_swap_cache(struct folio *folio, swp_entry_t entry,
 		}
 		address_space->nrpages += nr;
 		__mod_node_page_state(page_pgdat(&folio->page), NR_FILE_PAGES, nr);
-		__mod_lruvec_state(mem_cgroup_lruvec(page_pgdat(&folio->page),
-							     page_memcg(&folio->page)),
-						   NR_SWAPCACHE, nr);
+		__mod_lruvec_state(swapcache_lruvec(folio), NR_SWAPCACHE, nr);
 		ADD_CACHE_INFO(add_total, nr);
 unlock:
 		xas_unlock_irq(&xas);
@@ -201,9 +218,7 @@ void __delete_from_swap_cache(struct page *page, swp_entry_t entry,
 	ClearPageSwapCache(&folio->page);
 	address_space->nrpages -= nr;
 	__mod_node_page_state(page_pgdat(&folio->page), NR_FILE_PAGES, -nr);
-	__mod_lruvec_state(mem_cgroup_lruvec(page_pgdat(&folio->page),
-						     page_memcg(&folio->page)),
-					   NR_SWAPCACHE, -nr);
+	__mod_lruvec_state(swapcache_lruvec(folio), NR_SWAPCACHE, -nr);
 	ADD_CACHE_INFO(del_total, nr);
 }
 
