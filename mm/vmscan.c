@@ -3402,6 +3402,19 @@ static int page_update_gen(struct page *page, int gen, int *type, unsigned long 
 	return ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 }
 
+/*
+ * Page-based equivalent of upstream walk_update_folio(): read max_seq
+ * fresh for every updated page instead of reusing the generation
+ * snapshotted at walk entry, so pages promoted mid-walk by a racing
+ * aging pass are compared against the current generation.
+ */
+static int walk_update_page(struct vm_area_struct *vma, struct lruvec *lruvec,
+			    struct page *page, int *type, int *new_gen)
+{
+	*new_gen = lru_gen_from_seq(READ_ONCE(lruvec->lrugen.max_seq));
+	return page_update_gen(page, *new_gen, type, vma->vm_flags);
+}
+
 static int __page_inc_gen(struct page *page, int old_gen, bool *increased)
 {
 	unsigned long new_flags, old_flags;
@@ -3706,7 +3719,7 @@ restart:
 		    !(PageAnon(page) && PageSwapBacked(page) && !PageSwapCache(page)))
 			set_page_dirty(page);
 
-		old_gen = page_update_gen(page, new_gen, &type, walk->vma->vm_flags);
+		old_gen = walk_update_page(walk->vma, priv->lruvec, page, &type, &new_gen);
 		if (old_gen >= 0 && old_gen != new_gen)
 			update_batch_size(priv, page, old_gen, new_gen, type);
 		else if (lru_gen_set_refs(page, walk->vma->vm_flags)) {
@@ -3791,7 +3804,7 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long next, struct vm_area
 		    !(PageAnon(page) && PageSwapBacked(page) && !PageSwapCache(page)))
 			set_page_dirty(page);
 
-		old_gen = page_update_gen(page, new_gen, &type, vma->vm_flags);
+		old_gen = walk_update_page(vma, priv->lruvec, page, &type, &new_gen);
 		if (old_gen >= 0 && old_gen != new_gen)
 			update_batch_size(priv, page, old_gen, new_gen, type);
 		else if (lru_gen_set_refs(page, vma->vm_flags)) {
@@ -4625,7 +4638,7 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr)
 		if (!page_is_file_cache(page) && !can_swap)
 			continue;
 
-		old_gen = page_update_gen(page, new_gen, &type, vma->vm_flags);
+		old_gen = walk_update_page(vma, lruvec, page, &type, &new_gen);
 		if (old_gen < 0 || old_gen == new_gen)
 			continue;
 
