@@ -52,7 +52,6 @@ struct ssg_data {
 	 * I/O context information for each request
 	 */
 	struct ssg_request_info *rq_info;
-	unsigned int nr_rq_info;
 
 	/*
 	 * Statistics

@@ -123,8 +123,7 @@ struct elevator_mq_ops {
 	void (*elevator_registered_fn)(struct request_queue *q);
 
 	ANDROID_KABI_RESERVE(1);
-	ANDROID_KABI_USE(2, int (*prepare_depth)(struct blk_mq_hw_ctx *,
-						 unsigned int));
+	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
 };
