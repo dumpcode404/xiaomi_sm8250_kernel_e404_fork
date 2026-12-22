@@ -766,7 +766,7 @@ static bool ssg_has_work(struct blk_mq_hw_ctx *hctx)
  */
 static ssize_t ssg_var_show(int var, char *page)
 {
-	return sysfs_emit(page, "%d\n", var);
+	return sprintf(page, "%d\n", var);
 }
 
 #define SHOW_FUNCTION(__FUNC, __VAR, __CONV)				\
