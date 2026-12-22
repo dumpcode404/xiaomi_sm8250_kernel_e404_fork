@@ -545,7 +545,6 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
 {
 	struct ssg_data *ssg;
 	struct elevator_queue *eq;
-	int ret;
 
 	eq = elevator_alloc(q, e);
 	if (!eq)
@@ -573,11 +572,8 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
 	ssg->congestion_threshold_rqs =
 		q->nr_requests * congestion_threshold / 100U;
 	ret = ssg_grow_rq_info(ssg, q->nr_requests);
-	if (ret) {
-		kfree(ssg);
-		kobject_put(&eq->kobj);
-		return ret;
-	}
+	if (ret)
+		goto free_ssg;
 
 	spin_lock_init(&ssg->lock);
 	spin_lock_init(&ssg->zone_lock);
