@@ -150,6 +150,9 @@ static int __add_to_swap_cache(struct folio *folio, swp_entry_t entry,
 		}
 		address_space->nrpages += nr;
 		__mod_node_page_state(page_pgdat(&folio->page), NR_FILE_PAGES, nr);
+		__mod_lruvec_state(mem_cgroup_lruvec(page_pgdat(&folio->page),
+							     page_memcg(&folio->page)),
+						   NR_SWAPCACHE, nr);
 		ADD_CACHE_INFO(add_total, nr);
 unlock:
 		xas_unlock_irq(&xas);
@@ -198,6 +201,9 @@ void __delete_from_swap_cache(struct page *page, swp_entry_t entry,
 	ClearPageSwapCache(&folio->page);
 	address_space->nrpages -= nr;
 	__mod_node_page_state(page_pgdat(&folio->page), NR_FILE_PAGES, -nr);
+	__mod_lruvec_state(mem_cgroup_lruvec(page_pgdat(&folio->page),
+						     page_memcg(&folio->page)),
+					   NR_SWAPCACHE, -nr);
 	ADD_CACHE_INFO(del_total, nr);
 }
 
