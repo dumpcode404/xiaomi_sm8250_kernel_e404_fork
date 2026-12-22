@@ -168,17 +168,21 @@ struct scan_control {
 #endif
 
 #ifdef ARCH_HAS_PREFETCHW
-#define prefetchw_prev_lru_page(_page, _base, _field)			\
-	do {								\
-		if ((_page)->lru.prev != _base) {			\
-			struct page *prev;				\
-									\
-			prev = lru_to_page(&(_page->lru));		\
-			prefetchw(&prev->_field);			\
-		}							\
-	} while (0)
+static inline void prefetchw_prev_lru_page(struct page *page,
+					   struct list_head *base)
+{
+	if (page->lru.prev != base) {
+		struct page *prev;
+
+		prev = lru_to_page(&page->lru);
+		prefetchw(&prev->flags);
+	}
+}
 #else
-#define prefetchw_prev_lru_page(_page, _base, _field) do { } while (0)
+static inline void prefetchw_prev_lru_page(struct page *page,
+					   struct list_head *base)
+{
+}
 #endif
 
 /*
@@ -1808,7 +1812,7 @@ static unsigned long isolate_lru_pages(unsigned long nr_to_scan,
 
 		folio = lru_to_folio(src);
 		page = folio_page(folio, 0);
-		prefetchw_prev_lru_page(page, src, flags);
+		prefetchw_prev_lru_page(page, src);
 
 		VM_BUG_ON_PAGE(!PageLRU(&folio->page), &folio->page);
 
@@ -4775,7 +4779,7 @@ static int scan_pages(unsigned long nr_to_scan, struct lruvec *lruvec,
 			VM_WARN_ON_ONCE_PAGE(page_is_file_cache(page) != type, page);
 			VM_WARN_ON_ONCE_PAGE(page_zonenum(page) != zone, page);
 
-			prefetchw_prev_lru_page(page, head, flags);
+			prefetchw_prev_lru_page(page, head);
 
 			scanned += delta;
 
@@ -5249,7 +5253,7 @@ static bool fill_evictable(struct lruvec *lruvec)
 			VM_WARN_ON_ONCE_PAGE(page_is_file_cache(page) != type, page);
 			VM_WARN_ON_ONCE_PAGE(page_lru_gen(page) != -1, page);
 
-			prefetchw_prev_lru_page(page, head, flags);
+			prefetchw_prev_lru_page(page, head);
 
 			del_page_from_lru_list(page, lruvec);
 			/*
@@ -5286,7 +5290,7 @@ static bool drain_evictable(struct lruvec *lruvec)
 			VM_WARN_ON_ONCE_PAGE(page_is_file_cache(page) != type, page);
 			VM_WARN_ON_ONCE_PAGE(page_zonenum(page) != zone, page);
 
-			prefetchw_prev_lru_page(page, head, flags);
+			prefetchw_prev_lru_page(page, head);
 
 			success = lru_gen_del_page(lruvec, page, false);
 			VM_WARN_ON_ONCE(!success);
