@@ -3478,9 +3478,10 @@ static void update_batch_size(struct lru_gen_mm_walk *walk, struct page *page,
 	walk->nr_pages[new_gen][type][zone] += delta;
 }
 
-static void reset_batch_size(struct lruvec *lruvec, struct lru_gen_mm_walk *walk)
+static void reset_batch_size(struct lru_gen_mm_walk *walk)
 {
 	int gen, type, zone;
+	struct lruvec *lruvec = lruvec_live_lock_irq(walk->lruvec);
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 
 	walk->batched = 0;
@@ -3500,6 +3501,8 @@ static void reset_batch_size(struct lruvec *lruvec, struct lru_gen_mm_walk *walk
 			lru += LRU_ACTIVE;
 		__update_lru_size(lruvec, lru, zone, delta);
 	}
+
+	lruvec_unlock_irq(lruvec);
 }
 
 static int should_skip_vma(unsigned long start, unsigned long end, struct mm_walk *walk)
@@ -4001,11 +4004,8 @@ static void walk_mm(struct lruvec *lruvec, struct mm_struct *mm, struct lru_gen_
 
 		mem_cgroup_unlock_pages();
 
-		if (walk->batched) {
-			spin_lock_irq(&pgdat->lru_lock);
-			reset_batch_size(lruvec, walk);
-			spin_unlock_irq(&pgdat->lru_lock);
-		}
+		if (walk->batched)
+			reset_batch_size(walk);
 
 		cond_resched();
 	} while (err == -EAGAIN);
@@ -5016,16 +5016,17 @@ retry:
 	putback_inactive_pages(lruvec, &list, false);
 	putback_inactive_pages_tail(lruvec, &rotate);
 
-	walk = current->reclaim_state ? current->reclaim_state->mm_walk : NULL;
-	if (walk && walk->batched)
-		reset_batch_size(lruvec, walk);
-
 	item = current_is_kswapd() ? PGSTEAL_KSWAPD : PGSTEAL_DIRECT;
 	if (global_reclaim(sc))
 		__count_vm_events(item, reclaimed);
 	__count_memcg_events(memcg, item, reclaimed);
 
 	spin_unlock_irq(&pgdat->lru_lock);
+
+	walk = current->reclaim_state ? current->reclaim_state->mm_walk : NULL;
+	if (walk && walk->batched)
+		reset_batch_size(walk);
+
 	mem_cgroup_uncharge_list(&list);
 	free_unref_page_list(&list);
 	mem_cgroup_uncharge_list(&rotate);
