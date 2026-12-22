@@ -4752,6 +4752,17 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 	memcg->high = PAGE_COUNTER_MAX;
 
 	memcg_offline_kmem(memcg);
+
+	if (lru_gen_enabled()) {
+		struct mem_cgroup *parent = parent_mem_cgroup(memcg);
+		int nid;
+
+		for_each_node(nid) {
+			max_lru_gen_memcg(parent, nid);
+			lru_gen_reparent_memcg(memcg, parent, nid);
+		}
+	}
+
 	wb_memcg_offline(memcg);
 
 	mem_cgroup_id_put(memcg);
