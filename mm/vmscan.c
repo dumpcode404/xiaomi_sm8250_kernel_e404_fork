@@ -1960,7 +1960,8 @@ static int too_many_isolated(struct pglist_data *pgdat, int file,
 }
 
 static noinline_for_stack void
-putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
+putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list,
+		       bool do_rotate)
 {
 	struct zone_reclaim_stat *reclaim_stat = &lruvec->reclaim_stat;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
@@ -1984,7 +1985,19 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list)
 		lruvec = mem_cgroup_page_lruvec(page, pgdat);
 
 		SetPageLRU(page);
-		add_folio_to_lru_list(page_folio(page), lruvec);
+		/*
+		 * Put clean, unreferenced and unpinned pages that may have
+		 * missed their rotation at the tail to avoid cold/hot
+		 * inversion. Compound pages stay at the head (the
+		 * order-0 refcount check below is not exact for them).
+		 */
+		if (do_rotate && !PageActive(page) && !page_mapped(page) &&
+		    !PageDirty(page) && !PageWriteback(page) &&
+		    !PageReferenced(page) && !PageCompound(page) &&
+		    page_ref_count(page) == 1)
+			add_folio_to_lru_list_tail(page_folio(page), lruvec);
+		else
+			add_folio_to_lru_list(page_folio(page), lruvec);
 
 		if (PageActive(page)) {
 			int file = page_is_file_cache(page);
@@ -2157,7 +2170,7 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
 				   nr_reclaimed);
 	}
 
-	putback_inactive_pages(lruvec, &page_list);
+	putback_inactive_pages(lruvec, &page_list, true);
 
 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, -nr_taken);
 
@@ -4983,7 +4996,7 @@ retry:
 
 	spin_lock_irq(&pgdat->lru_lock);
 
-	putback_inactive_pages(lruvec, &list);
+	putback_inactive_pages(lruvec, &list, false);
 	putback_inactive_pages_tail(lruvec, &rotate);
 
 	walk = current->reclaim_state ? current->reclaim_state->mm_walk : NULL;
