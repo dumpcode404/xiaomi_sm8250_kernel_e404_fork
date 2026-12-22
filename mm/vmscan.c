@@ -5072,8 +5072,10 @@ retry:
 	spin_unlock_irq(&pgdat->lru_lock);
 
 	walk = current->reclaim_state ? current->reclaim_state->mm_walk : NULL;
-	if (walk && walk->batched)
+	if (walk && walk->batched) {
+		walk->lruvec = lruvec;
 		reset_batch_size(walk);
+	}
 
 	mem_cgroup_uncharge_list(&list);
 	free_unref_page_list(&list);
