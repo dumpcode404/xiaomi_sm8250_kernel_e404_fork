@@ -8,7 +8,6 @@
 struct ssg_request_info {
 	pid_t tgid;
 	unsigned int data_size;
-	bool async_write;
 
 	struct blkcg_gq *blkg;
 
