@@ -5942,7 +5942,21 @@ void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)
 	int type;
 
 	for (type = 0; type < ANON_AND_FILE; type++) {
+		int attempts = 0;
+
 		while (get_nr_gens(lruvec, type) < MAX_NR_GENS) {
+			/*
+			 * Each successful advance grows nr_gens by one (a
+			 * concurrent ager may do it instead), so 2*MAX_NR_GENS
+			 * attempts is a generous bound. Bail out rather than
+			 * spin in css_offline if aging progress stalls (e.g.
+			 * inc_min_seq() cannot advance because the oldest
+			 * generation keeps being refilled); splicing by gen
+			 * index remains safe and the parent grows to
+			 * MAX_NR_GENS naturally under later reclaim pressure.
+			 */
+			if (++attempts > 2 * MAX_NR_GENS)
+				break;
 			try_to_inc_max_seq_nowalk(memcg, lruvec);
 			cond_resched();
 		}
