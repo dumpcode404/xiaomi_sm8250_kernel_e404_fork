@@ -4730,6 +4730,43 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
 	return 0;
 }
 
+/*
+ * Move the dying memcg's lruvec base counters to the parent. The
+ * reparented pages keep freeing into the parent lruvec stats
+ * (folio_lruvec() resolves through the parent after splicing), so
+ * without moving the positive bases the parent counters permanently
+ * underflow and lruvec_page_state_local() readers such as
+ * count_shadow_nodes() see a distorted budget. Per-cpu batched
+ * deltas not yet flushed to the base counters stay with the dying
+ * memcg and are discarded with it (bounded by the charge batch).
+ */
+static void reparent_lruvec_state_local(struct mem_cgroup *memcg,
+					struct mem_cgroup *parent, int nid)
+{
+	struct mem_cgroup_per_node *pn = mem_cgroup_nodeinfo(memcg, nid);
+	struct mem_cgroup_per_node *parent_pn = mem_cgroup_nodeinfo(parent, nid);
+	int i;
+
+	for (i = 0; i < NR_LRU_LISTS; i++) {
+		int idx = NR_LRU_BASE + i;
+		long x = atomic_long_read(&pn->lruvec_stat[idx]);
+
+		if (x) {
+			atomic_long_add(x, &parent_pn->lruvec_stat[idx]);
+			atomic_long_add(-x, &pn->lruvec_stat[idx]);
+		}
+	}
+
+	for (i = NR_SLAB_RECLAIMABLE; i <= NR_SLAB_UNRECLAIMABLE; i++) {
+		long x = atomic_long_read(&pn->lruvec_stat[i]);
+
+		if (x) {
+			atomic_long_add(x, &parent_pn->lruvec_stat[i]);
+			atomic_long_add(-x, &pn->lruvec_stat[i]);
+		}
+	}
+}
+
 static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
@@ -4760,6 +4797,7 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 		for_each_node(nid) {
 			max_lru_gen_memcg(parent, nid);
 			lru_gen_reparent_memcg(memcg, parent, nid);
+			reparent_lruvec_state_local(memcg, parent, nid);
 		}
 	}
 
