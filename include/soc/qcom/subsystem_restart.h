@@ -166,6 +166,7 @@ void notify_proxy_unvote(struct device *device);
 void notify_before_auth_and_reset(struct device *device);
 void complete_err_ready(struct subsys_device *subsys);
 void complete_shutdown_ack(struct subsys_device *subsys);
+void reinit_shutdown_ack(struct subsys_device *subsys);
 struct subsys_device *find_subsys_device(const char *str);
 extern int wait_for_shutdown_ack(struct subsys_desc *desc);
 #else
@@ -230,6 +231,8 @@ static inline int wait_for_shutdown_ack(struct subsys_desc *desc)
 {
 	return -EOPNOTSUPP;
 }
+
+static inline void reinit_shutdown_ack(struct subsys_device *subsys) { }
 #endif /* CONFIG_MSM_SUBSYSTEM_RESTART */
 
 #endif
