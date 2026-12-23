@@ -2462,41 +2462,58 @@ single_page:
 }
 
 /*
- * Check whether there is a suitable fallback freepage with requested order.
- * If only_stealable is true, this function returns fallback_mt only if
- * we can steal other freepages all together. This would help to reduce
- * fragmentation due to mixed migratetype pages in one pageblock.
+ * Whether any fallback migratetype could be claimed at this order.
+ * Local equivalent of upstream should_try_claim_block(), expressed
+ * through the per-candidate can_steal_fallback() check that this
+ * tree's steal path already uses.
  */
-int find_suitable_fallback(struct free_area *area, unsigned int order,
-			int migratetype, bool only_stealable, bool *can_steal,
-			unsigned int start_order)
+static bool can_claim_block(unsigned int order, int start_mt,
+			    unsigned int start_order)
 {
 	int i;
-	int fallback_mt;
+
+	for (i = 0; fallbacks[start_mt][i] != MIGRATE_TYPES; i++) {
+		if (can_steal_fallback(order, start_mt,
+				       fallbacks[start_mt][i], start_order))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Check whether there is a suitable fallback freepage with requested order.
+ * If claimable is true, this function returns FALLBACK_FOUND only if
+ * we would do this whole-block claiming. This would help to reduce
+ * fragmentation due to mixed migratetype pages in one pageblock.
+ */
+enum fallback_result
+find_suitable_fallback(struct free_area *area, unsigned int order,
+		       int migratetype, bool claimable,
+		       unsigned int start_order, int *mt_out)
+{
+	int i;
+
+	if (claimable && !can_claim_block(order, migratetype, start_order))
+		return FALLBACK_NOCLAIM;
 
 	if (area->nr_free == 0)
-		return -1;
+		return FALLBACK_EMPTY;
 
-	*can_steal = false;
 	for (i = 0;; i++) {
-		fallback_mt = fallbacks[migratetype][i];
+		int fallback_mt = fallbacks[migratetype][i];
+
 		if (fallback_mt == MIGRATE_TYPES)
 			break;
 
 		if (list_empty(&area->free_list[fallback_mt]))
 			continue;
 
-		if (can_steal_fallback(order, migratetype, fallback_mt, start_order))
-			*can_steal = true;
-
-		if (!only_stealable)
-			return fallback_mt;
-
-		if (*can_steal)
-			return fallback_mt;
+		if (mt_out)
+			*mt_out = fallback_mt;
+		return FALLBACK_FOUND;
 	}
 
-	return -1;
+	return FALLBACK_EMPTY;
 }
 
 /*
@@ -2656,10 +2673,14 @@ __rmqueue_fallback(struct zone *zone, int order, int start_migratetype,
 	for (current_order = MAX_ORDER - 1; current_order >= min_order;
 				--current_order) {
 		area = &(zone->free_area[current_order]);
-		fallback_mt = find_suitable_fallback(area, current_order,
-				start_migratetype, false, &can_steal, order);
-		if (fallback_mt == -1)
+		if (find_suitable_fallback(area, current_order,
+					start_migratetype, false, order,
+					&fallback_mt) == FALLBACK_EMPTY)
 			continue;
+
+		can_steal = can_steal_fallback(current_order,
+						       start_migratetype,
+						       fallback_mt, order);
 
 		/*
 		 * We cannot steal all free pages from the pageblock and the
@@ -2695,10 +2716,14 @@ find_smallest:
 	for (current_order = order; current_order < MAX_ORDER;
 							current_order++) {
 		area = &(zone->free_area[current_order]);
-		fallback_mt = find_suitable_fallback(area, current_order,
-				start_migratetype, false, &can_steal, order);
-		if (fallback_mt != -1)
+		if (find_suitable_fallback(area, current_order,
+					start_migratetype, false, order,
+					&fallback_mt) == FALLBACK_FOUND) {
+			can_steal = can_steal_fallback(current_order,
+						       start_migratetype,
+						       fallback_mt, order);
 			break;
+		}
 	}
 
 	/*

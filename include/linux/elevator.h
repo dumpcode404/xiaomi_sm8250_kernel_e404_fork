@@ -122,9 +122,12 @@ struct elevator_mq_ops {
 	void (*exit_icq)(struct io_cq *);
 	void (*elevator_registered_fn)(struct request_queue *q);
 
-	ANDROID_KABI_RESERVE(1);
-	ANDROID_KABI_RESERVE(2);
-	ANDROID_KABI_RESERVE(3);
+	ANDROID_KABI_USE(1, bool (*allow_request_merge)(struct request *,
+						       struct request *));
+	ANDROID_KABI_USE(2, int (*prepare_depth)(struct blk_mq_hw_ctx *,
+						 unsigned int));
+	ANDROID_KABI_USE(3, bool (*allow_plug_merge)(struct request *,
+						     struct bio *));
 	ANDROID_KABI_RESERVE(4);
 };
 

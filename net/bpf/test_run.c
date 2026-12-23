@@ -4,6 +4,7 @@
  * modify it under the terms of version 2 of the GNU General Public
  * License as published by the Free Software Foundation.
  */
+#include <linux/bottom_half.h>
 #include <linux/bpf.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
@@ -29,6 +30,8 @@ static void bpf_test_timer_enter(struct bpf_test_timer *t)
 	__acquires(rcu)
 {
 	rcu_read_lock();
+	/* Networking helpers share per-CPU scratch space with softirqs. */
+	local_bh_disable();
 	if (t->mode == NO_PREEMPT)
 		preempt_disable();
 	else
@@ -46,6 +49,7 @@ static void bpf_test_timer_leave(struct bpf_test_timer *t)
 		preempt_enable();
 	else
 		migrate_enable();
+	local_bh_enable();
 	rcu_read_unlock();
 }
 

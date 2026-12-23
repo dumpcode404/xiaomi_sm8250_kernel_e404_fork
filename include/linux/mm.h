@@ -466,6 +466,20 @@ struct vm_fault {
 					 */
 };
 
+/*
+ * vma_is_mm_backed() - Is @vma backed by core mm?
+ * @vma: The VMA to test.
+ *
+ * A fixed or non-mm-managed mapping sets VM_PFNMAP, VM_MIXEDMAP or
+ * VM_DONTEXPAND. VM_IO alone does not make a mapping non-mm-backed.
+ *
+ * Returns: true if the VMA is mm-backed, otherwise false.
+ */
+static inline bool vma_is_mm_backed(const struct vm_area_struct *vma)
+{
+	return !(vma->vm_flags & (VM_PFNMAP | VM_MIXEDMAP | VM_DONTEXPAND));
+}
+
 /* page entry size for vm->huge_fault() */
 enum page_entry_size {
 	PE_SIZE_PTE = 0,

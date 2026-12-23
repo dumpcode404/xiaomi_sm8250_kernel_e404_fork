@@ -614,10 +614,7 @@ struct sched_dl_entity {
 	 * task has to wait for a replenishment to be performed at the
 	 * next firing of dl_timer.
 	 *
-	 * @dl_boosted tells if we are boosted due to DI. If so we are
-	 * outside bandwidth enforcement mechanism (but only until we
-	 * exit the critical section);
-	 *
+
 	 * @dl_yielded tells if task gave up the CPU before consuming
 	 * all its available runtime during the last job.
 	 *
@@ -632,7 +629,7 @@ struct sched_dl_entity {
 	 * overruns.
 	 */
 	unsigned int			dl_throttled      : 1;
-	unsigned int			dl_boosted        : 1;
+
 	unsigned int			dl_yielded        : 1;
 	unsigned int			dl_non_contending : 1;
 	unsigned int			dl_overrun	  : 1;
@@ -651,6 +648,11 @@ struct sched_dl_entity {
 	 * time.
 	 */
 	struct hrtimer inactive_timer;
+
+#ifdef CONFIG_RT_MUTEXES
+	/* Points to the deadline donor while boosted, otherwise to self. */
+	struct sched_dl_entity *pi_se;
+#endif
 };
 
 #ifdef CONFIG_UCLAMP_TASK
@@ -753,10 +755,9 @@ struct task_struct {
 	 */
 	int				recent_used_cpu;
 	int				wake_cpu;
-	/* CPU charged while in_iowait. */
-	int				iowait_cpu;
-	int				iowait_started;
 #endif
+	/* CPU charged for the current I/O sleep, or -1 if uncharged. */
+	int				iowait_cpu;
 	int				on_rq;
 
 	int				prio;
@@ -803,8 +804,14 @@ struct task_struct {
 	unsigned int			policy;
 	unsigned long			max_allowed_capacity;
 	int				nr_cpus_allowed;
+	const struct cpumask		*cpus_ptr;
 	cpumask_t			cpus_allowed;
 	cpumask_t			cpus_requested;
+#ifdef CONFIG_SMP
+	unsigned short			migration_disabled;
+	unsigned short			migration_flags;
+	struct set_affinity_pending	*migration_pending;
+#endif
 
 #ifdef CONFIG_PREEMPT_RCU
 	int				rcu_read_lock_nesting;
@@ -1727,10 +1734,15 @@ current_restore_flags(unsigned long orig_flags, unsigned long flags)
 extern int cpuset_cpumask_can_shrink(const struct cpumask *cur, const struct cpumask *trial);
 extern int task_can_attach(struct task_struct *p, const struct cpumask *cs_effective_cpus);
 #ifdef CONFIG_SMP
+/* Both require pi_lock; the locked variant also requires the rq lock. */
+void do_set_cpus_allowed_locked(struct task_struct *p, const struct cpumask *new_mask);
 extern void do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask);
 extern int set_cpus_allowed_ptr(struct task_struct *p, const struct cpumask *new_mask);
 extern bool cpupri_check_rt(void);
 #else
+static inline void do_set_cpus_allowed_locked(struct task_struct *p, const struct cpumask *new_mask)
+{
+}
 static inline void do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask)
 {
 }

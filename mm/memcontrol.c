@@ -4730,6 +4730,80 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
 	return 0;
 }
 
+/*
+ * Drain one cpu's batched lruvec counter deltas for @pn into its base
+ * counters. Runs on the target cpu via smp_call_function_single() from
+ * reparent_lruvec_state_local(), for exactly the indices that function
+ * is about to move to the parent.
+ */
+static void drain_lruvec_stat_cpu(void *info)
+{
+	struct mem_cgroup_per_node *pn = info;
+	int i;
+
+	for (i = 0; i < NR_LRU_LISTS; i++) {
+		int idx = NR_LRU_BASE + i;
+		long x = this_cpu_xchg(pn->lruvec_stat_cpu->count[idx], 0);
+
+		if (x)
+			atomic_long_add(x, &pn->lruvec_stat[idx]);
+	}
+
+	for (i = NR_SLAB_RECLAIMABLE; i <= NR_SLAB_UNRECLAIMABLE; i++) {
+		long x = this_cpu_xchg(pn->lruvec_stat_cpu->count[i], 0);
+
+		if (x)
+			atomic_long_add(x, &pn->lruvec_stat[i]);
+	}
+}
+
+/*
+ * Move the dying memcg's lruvec base counters to the parent. The
+ * reparented pages keep freeing into the parent lruvec stats
+ * (folio_lruvec() resolves through the parent after splicing), so
+ * without moving the positive bases the parent counters permanently
+ * underflow and lruvec_page_state_local() readers such as
+ * count_shadow_nodes() see a distorted budget. Per-cpu batches are
+ * drained into the bases first below, so the moved totals are
+ * complete except for deltas still pending on offline cpus.
+ */
+static void reparent_lruvec_state_local(struct mem_cgroup *memcg,
+					struct mem_cgroup *parent, int nid)
+{
+	struct mem_cgroup_per_node *pn = mem_cgroup_nodeinfo(memcg, nid);
+	struct mem_cgroup_per_node *parent_pn = mem_cgroup_nodeinfo(parent, nid);
+	int cpu, i;
+
+	/*
+	 * Flush percpu batches first so the bases moved below are complete.
+	 * Batches still pending on other cpus afterwards stay with the
+	 * dying memcg and are discarded with it (bounded by the charge
+	 * batch threshold); offline cpus cannot be drained this way and
+	 * their pending deltas are likewise discarded, as in stock drain.
+	 */
+	for_each_possible_cpu(cpu)
+		smp_call_function_single(cpu, drain_lruvec_stat_cpu, pn, 1);
+
+	for (i = 0; i < NR_LRU_LISTS; i++) {
+		int idx = NR_LRU_BASE + i;
+		long x = atomic_long_read(&pn->lruvec_stat[idx]);
+
+		if (x) {
+			atomic_long_add(x, &parent_pn->lruvec_stat[idx]);
+			atomic_long_add(-x, &pn->lruvec_stat[idx]);
+		}
+	}
+
+	for (i = NR_SLAB_RECLAIMABLE; i <= NR_SLAB_UNRECLAIMABLE; i++) {
+		long x = atomic_long_read(&pn->lruvec_stat[i]);
+
+		if (x) {
+			atomic_long_add(x, &parent_pn->lruvec_stat[i]);
+			atomic_long_add(-x, &pn->lruvec_stat[i]);
+		}
+	}
+}
+
 static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
@@ -4752,6 +4826,18 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 	memcg->high = PAGE_COUNTER_MAX;
 
 	memcg_offline_kmem(memcg);
+
+	if (lru_gen_enabled()) {
+		struct mem_cgroup *parent = parent_mem_cgroup(memcg);
+		int nid;
+
+		for_each_node(nid) {
+			max_lru_gen_memcg(parent, nid);
+			lru_gen_reparent_memcg(memcg, parent, nid);
+			reparent_lruvec_state_local(memcg, parent, nid);
+		}
+	}
+
 	wb_memcg_offline(memcg);
 
 	mem_cgroup_id_put(memcg);

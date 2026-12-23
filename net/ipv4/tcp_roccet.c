@@ -197,8 +197,9 @@ static int param_check(void)
 		return -EINVAL;
 	}
 
-	if (bic_scale <= 0) {
-		pr_err_once("TCP ROCCET: bic_scale must be positive\n");
+	if (bic_scale <= 0 || bic_scale > INT_MAX / 10) {
+		pr_err_once("TCP ROCCET: bic_scale must be between 1 and %d\n",
+			    INT_MAX / 10);
 
 		return -EINVAL;
 	}
@@ -1318,6 +1319,15 @@ static void roccet_control(struct sock *sk, u32 ack, int flag,
 
 	u32 now = jiffies_to_usecs(tcp_jiffies32);
 	enum roccet_state prev_state = ca->state;
+
+	/* The SYN-ACK can reach congestion control before tcp_init_transfer().
+	 * roccet_reset() seeds the minimum with U32_MAX, never zero. Keep
+	 * the initial pacing estimate without growing cwnd on the SYN.
+	 */
+	if (unlikely(!ca->curr_min_rtt)) {
+		roccet_update_pacing_rate(sk);
+		return;
+	}
 
 	/* Update ack rate. Even on no new acks/sacks. */
 	update_ack_rate(ca, rs->acked_sacked, now);

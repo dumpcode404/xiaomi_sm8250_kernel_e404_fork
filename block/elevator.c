@@ -41,7 +41,6 @@
 
 #include "blk.h"
 #include "blk-mq-sched.h"
-#include "blk-pm.h"
 #include "blk-wbt.h"
 
 static DEFINE_SPINLOCK(elv_list_lock);
@@ -558,6 +557,34 @@ void elv_bio_merged(struct request_queue *q, struct request *rq,
 		e->type->ops.sq.elevator_bio_merged_fn(q, rq, bio);
 }
 
+#ifdef CONFIG_PM
+static void blk_pm_requeue_request(struct request *rq)
+{
+	if (rq->q->dev && !(rq->rq_flags & RQF_PM) &&
+	    (rq->rq_flags & (RQF_PM_ADDED | RQF_FLUSH_SEQ))) {
+		rq->rq_flags &= ~RQF_PM_ADDED;
+		rq->q->nr_pending--;
+	}
+}
+
+static void blk_pm_add_request(struct request_queue *q, struct request *rq)
+{
+	if (q->dev && !(rq->rq_flags & RQF_PM)) {
+		rq->rq_flags |= RQF_PM_ADDED;
+		if (q->nr_pending++ == 0 &&
+		    (q->rpm_status == RPM_SUSPENDED ||
+		     q->rpm_status == RPM_SUSPENDING))
+			pm_request_resume(q->dev);
+	}
+}
+#else
+static inline void blk_pm_requeue_request(struct request *rq) {}
+static inline void blk_pm_add_request(struct request_queue *q,
+				      struct request *rq)
+{
+}
+#endif
+
 void elv_requeue_request(struct request_queue *q, struct request *rq)
 {
 	/*
@@ -948,9 +975,8 @@ out:
 }
 
 /*
- * For blk-mq devices, we default to using mq-deadline, if available, for single
- * queue devices.  If deadline isn't available OR we have multiple queues,
- * default to "none".
+ * Only select a default scheduler for single hardware queues.
+ * Prefer SSG on non-zoned queues and retain the existing fallback.
  */
 int elevator_init_mq(struct request_queue *q)
 {
@@ -965,8 +991,18 @@ int elevator_init_mq(struct request_queue *q)
 	if (unlikely(q->elevator))
 		goto out;
 
-	if (IS_ENABLED(CONFIG_MQ_IOSCHED_SSG)) {
+	if (IS_ENABLED(CONFIG_MQ_IOSCHED_SSG) && !blk_queue_is_zoned(q)) {
 		e = elevator_get(q, "ssg", false);
+		if (e) {
+			if (!blk_mq_init_sched(q, e))
+				return 0;
+			elevator_put(e);
+			q->nr_requests = q->tag_set->queue_depth;
+		}
+	}
+
+	if (IS_ENABLED(CONFIG_IOSCHED_BFQ)) {
+		e = elevator_get(q, "bfq", false);
 		if (!e)
 			goto out;
 	} else {

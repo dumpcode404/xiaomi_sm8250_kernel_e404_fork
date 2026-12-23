@@ -372,6 +372,7 @@ static struct qmi_elem_info qmi_ssctl_shutdown_resp_msg_ei[] = {
 int sysmon_send_shutdown(struct subsys_desc *dest_desc)
 {
 	struct qmi_ssctl_shutdown_resp_msg resp = { { 0, 0 } };
+	struct subsys_device *subsys_dev;
 	struct sysmon_qmi_data *data = NULL, *temp;
 	const char *dest_ss = dest_desc->name;
 	char req = 0;
@@ -402,6 +403,9 @@ int sysmon_send_shutdown(struct subsys_desc *dest_desc)
 
 	if (!data->connected)
 		return -EAGAIN;
+
+	subsys_dev = find_subsys_device(dest_desc->name);
+	reinit_shutdown_ack(subsys_dev);
 
 	ret = qmi_txn_init(&data->clnt_handle, &txn,
 			qmi_ssctl_shutdown_resp_msg_ei,
@@ -441,14 +445,14 @@ int sysmon_send_shutdown(struct subsys_desc *dest_desc)
 	}
 
 	shutdown_ack_ret = wait_for_shutdown_ack(dest_desc);
-	if (shutdown_ack_ret > 0) {
+	if (shutdown_ack_ret == 0) {
 		ret = 0;
 		goto out;
-	} else if (shutdown_ack_ret < 0) {
-		pr_err("shutdown acknowledgment not received for %s\n",
-		       data->name);
-		ret = shutdown_ack_ret;
 	}
+
+	pr_err("shutdown acknowledgment not received for %s\n",
+	       data->name);
+	ret = shutdown_ack_ret;
 out:
 	return ret;
 }

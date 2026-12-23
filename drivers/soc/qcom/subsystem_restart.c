@@ -220,6 +220,13 @@ void complete_shutdown_ack(struct subsys_device *subsys)
 	complete(&subsys->shutdown_ack);
 }
 
+void reinit_shutdown_ack(struct subsys_device *subsys)
+{
+	if (subsys)
+		reinit_completion(&subsys->shutdown_ack);
+}
+EXPORT_SYMBOL(reinit_shutdown_ack);
+
 static struct subsys_tracking *subsys_get_track(struct subsys_device *subsys)
 {
 	struct subsys_soc_restart_order *order = subsys->restart_order;
@@ -939,11 +946,11 @@ int wait_for_shutdown_ack(struct subsys_desc *desc)
 	struct subsys_device *dev;
 
 	if (!desc)
-		return 0;
+		return -ENODEV;
 
 	dev = find_subsys_device(desc->name);
 	if (!dev)
-		return 0;
+		return -ENODEV;
 
 	ret = wait_for_completion_timeout(&dev->shutdown_ack,
 						msecs_to_jiffies(10000));
@@ -952,7 +959,7 @@ int wait_for_shutdown_ack(struct subsys_desc *desc)
 				desc->name);
 		return -ETIMEDOUT;
 	}
-	return ret;
+	return 0;
 }
 EXPORT_SYMBOL(wait_for_shutdown_ack);
 

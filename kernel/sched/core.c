@@ -6,6 +6,10 @@
  *  Copyright (C) 1991-2002  Linus Torvalds
  */
 #include "sched.h"
+#include <linux/cpu.h>
+#include <linux/completion.h>
+#include <linux/refcount.h>
+#include <linux/wait_bit.h>
 
 #include <linux/nospec.h>
 
@@ -387,29 +391,69 @@ static inline bool set_nr_if_polling(struct task_struct *p)
 #endif
 #endif
 
-void wake_q_add(struct wake_q_head *head, struct task_struct *task)
+static bool __wake_q_add(struct wake_q_head *head, struct task_struct *task)
 {
 	struct wake_q_node *node = &task->wake_q;
 
 	/*
 	 * Atomically grab the task, if ->wake_q is !nil already it means
-	 * its already queued (either by us or someone else) and will get the
+	 * it's already queued (either by us or someone else) and will get the
 	 * wakeup due to that.
 	 *
 	 * In order to ensure that a pending wakeup will observe our pending
 	 * state, even in the failed case, an explicit smp_mb() must be used.
 	 */
 	smp_mb__before_atomic();
-	if (cmpxchg_relaxed(&node->next, NULL, WAKE_Q_TAIL))
-		return;
-
-	get_task_struct(task);
+	if (unlikely(cmpxchg_relaxed(&node->next, NULL, WAKE_Q_TAIL)))
+		return false;
 
 	/*
 	 * The head is context local, there can be no concurrency.
 	 */
 	*head->lastp = node;
 	head->lastp = &node->next;
+	return true;
+}
+
+/**
+ * wake_q_add() - queue a wakeup for 'later' waking.
+ * @head: the wake_q_head to add @task to
+ * @task: the task to queue for 'later' wakeup
+ *
+ * Queue a task for later wakeup, most likely by the wake_up_q() call in the
+ * same context, _HOWEVER_ this is not guaranteed, the wakeup can come
+ * instantly.
+ *
+ * This function must be used as-if it were wake_up_process(); IOW the task
+ * must be ready to be woken at this location.
+ */
+void wake_q_add(struct wake_q_head *head, struct task_struct *task)
+{
+	if (__wake_q_add(head, task))
+		get_task_struct(task);
+}
+
+/**
+ * wake_q_add_safe() - safely queue a wakeup for 'later' waking.
+ * @head: the wake_q_head to add @task to
+ * @task: the task to queue for 'later' wakeup
+ *
+ * Queue a task for later wakeup, most likely by the wake_up_q() call in the
+ * same context, _HOWEVER_ this is not guaranteed, the wakeup can come
+ * instantly.
+ *
+ * This function must be used as-if it were wake_up_process(); IOW the task
+ * must be ready to be woken at this location.
+ *
+ * This function is essentially a task-safe equivalent to wake_q_add(). Callers
+ * that already hold reference to @task can call the 'safe' version and trust
+ * wake_q to do the right thing depending whether or not the @task is already
+ * queued for wakeup.
+ */
+void wake_q_add_safe(struct wake_q_head *head, struct task_struct *task)
+{
+	if (!__wake_q_add(head, task))
+		put_task_struct(task);
 }
 
 void wake_up_q(struct wake_q_head *head)
@@ -682,10 +726,14 @@ int tg_nop(struct task_group *tg, void *data)
 }
 #endif
 
-static void set_load_weight(struct task_struct *p, bool update_load)
+static void set_load_weight(struct task_struct *p, bool update_load, int prio)
 {
-	int prio = p->static_prio - MAX_RT_PRIO;
 	struct load_weight lw;
+
+	/* Only fair priorities have a corresponding nice weight. */
+	if (rt_prio(prio))
+		prio = p->static_prio;
+	prio -= MAX_RT_PRIO;
 
 	if (task_has_idle_policy(p)) {
 		lw.weight = scale_load(WEIGHT_IDLEPRIO);
@@ -1775,30 +1823,115 @@ void check_preempt_curr(struct rq *rq, struct task_struct *p, int flags)
 
 #ifdef CONFIG_SMP
 
-static inline bool is_per_cpu_kthread(struct task_struct *p)
+static void
+__do_set_cpus_allowed(struct task_struct *p, struct affinity_context *ctx);
+
+static int __set_cpus_allowed_ptr(struct task_struct *p,
+				  struct affinity_context *ctx);
+
+static void migrate_disable_switch(struct rq *rq, struct task_struct *p)
 {
-	if (!(p->flags & PF_KTHREAD))
-		return false;
+	struct rq_flags rf;
 
-	if (p->nr_cpus_allowed != 1)
-		return false;
+	if (likely(!p->migration_disabled))
+		return;
 
-	return true;
+	if (p->cpus_ptr != &p->cpus_allowed)
+		return;
+
+	rq = task_rq_lock(p, &rf);
+	update_rq_clock(rq);
+	__do_set_cpus_allowed(p, &(struct affinity_context) {
+		.new_mask = cpumask_of(rq->cpu),
+		.flags = SCA_MIGRATE_DISABLE,
+	});
+	task_rq_unlock(rq, p, &rf);
 }
 
+void migrate_disable(void)
+{
+	struct task_struct *p = current;
+
+	if (p->migration_disabled) {
+		SCHED_WARN_ON(p->migration_disabled == U16_MAX);
+		p->migration_disabled++;
+		return;
+	}
+
+	preempt_disable();
+	SCHED_WARN_ON(p->cpus_ptr != &p->cpus_allowed);
+	this_rq()->nr_pinned++;
+	p->migration_disabled = 1;
+	preempt_enable();
+}
+EXPORT_SYMBOL_GPL(migrate_disable);
+
+void migrate_enable(void)
+{
+	struct task_struct *p = current;
+
+	if (p->migration_disabled > 1) {
+		p->migration_disabled--;
+		return;
+	}
+
+	if (WARN_ON_ONCE(!p->migration_disabled))
+		return;
+
+	/*
+	 * Ensure stop_task runs either before or after this, and that
+	 * __set_cpus_allowed_ptr(SCA_MIGRATE_ENABLE) doesn't schedule().
+	 */
+	preempt_disable();
+	if (p->cpus_ptr != &p->cpus_allowed)
+		__set_cpus_allowed_ptr(p, &(struct affinity_context) {
+			.new_mask = &p->cpus_allowed,
+			.flags = SCA_MIGRATE_ENABLE,
+		});
+	/*
+	 * Mustn't clear migration_disabled() until cpus_ptr points back at the
+	 * regular cpus_allowed, otherwise things that race (eg.
+	 * select_fallback_rq) get confused.
+	 */
+	SCHED_WARN_ON(p->cpus_ptr != &p->cpus_allowed);
+	SCHED_WARN_ON(!this_rq()->nr_pinned);
+	barrier();
+	p->migration_disabled = 0;
+	this_rq()->nr_pinned--;
+	preempt_enable();
+}
+EXPORT_SYMBOL_GPL(migrate_enable);
+
+static int select_fallback_rq(int cpu, struct task_struct *p);
+
 /*
- * Per-CPU kthreads are allowed to run on !actie && online CPUs, see
+ * Per-CPU kthreads are allowed to run on !active && online CPUs, see
  * __set_cpus_allowed_ptr() and select_fallback_rq().
  */
 static inline bool is_cpu_allowed(struct task_struct *p, int cpu)
 {
-	if (!cpumask_test_cpu(cpu, &p->cpus_allowed))
+	/* When not in the task's cpumask, no point in looking further. */
+	if (!cpumask_test_cpu(cpu, p->cpus_ptr))
 		return false;
 
-	if (is_per_cpu_kthread(p))
+	/* migrate_disabled() must be allowed to finish. */
+	if (is_migration_disabled(p))
 		return cpu_online(cpu);
 
-	return cpu_active(cpu);
+	/* Non kernel threads are not allowed during either online or offline. */
+	if (!(p->flags & PF_KTHREAD))
+		return cpu_active(cpu);
+
+	/* KTHREAD_IS_PER_CPU is always allowed. */
+	if (kthread_is_per_cpu(p))
+		return cpu_online(cpu);
+
+	/* Regular kernel threads don't get to stay during offline. */
+	if (cpu_dying(cpu))
+		return false;
+
+	/* But are allowed during online. */
+	return cpu_online(cpu);
 }
 
 /*
@@ -1825,8 +1958,7 @@ static struct rq *move_queued_task(struct rq *rq, struct rq_flags *rf,
 {
 	lockdep_assert_held(&rq->lock);
 
-	WRITE_ONCE(p->on_rq, TASK_ON_RQ_MIGRATING);
-	dequeue_task(rq, p, DEQUEUE_NOCLOCK);
+	deactivate_task(rq, p, DEQUEUE_NOCLOCK);
 	set_task_cpu(p, new_cpu);
 	rq_unlock(rq, rf);
 
@@ -1834,122 +1966,539 @@ static struct rq *move_queued_task(struct rq *rq, struct rq_flags *rf,
 
 	rq_lock(rq, rf);
 	WARN_ON_ONCE(task_cpu(p) != new_cpu);
-	enqueue_task(rq, p, 0);
-	p->on_rq = TASK_ON_RQ_QUEUED;
+	activate_task(rq, p, 0);
 	check_preempt_curr(rq, p, 0);
 
 	return rq;
 }
 
 struct migration_arg {
-	struct task_struct *task;
-	int dest_cpu;
+	struct task_struct		*task;
+	int				dest_cpu;
+	struct set_affinity_pending	*pending;
 };
 
 /*
- * Move (not current) task off this CPU, onto the destination CPU. We're doing
- * this because either it can't run here any more (set_cpus_allowed()
- * away from this CPU, or CPU going down), or because we're
- * attempting to rebalance this task on exec (sched_exec).
- *
- * So we race with normal scheduler movements, but that's OK, as long
- * as the task is no longer on this CPU.
+ * @refs: number of wait_for_completion()
+ * @stop_pending: is @stop_work in use
  */
-static struct rq *__migrate_task(struct rq *rq, struct rq_flags *rf,
-				 struct task_struct *p, int dest_cpu)
+struct set_affinity_pending {
+	refcount_t		refs;
+	unsigned int		stop_pending;
+	struct completion	done;
+	int			result;
+	struct cpu_stop_work	stop_work;
+	struct migration_arg	arg;
+};
+
+/* The chosen destination can go offline while the stopper is pending. */
+static struct rq *move_affinity_task(struct rq *rq, struct rq_flags *rf,
+				     struct task_struct *p, int cpu)
 {
-	/* Affinity changed (again). */
-	if (!is_cpu_allowed(p, dest_cpu))
+	if (!is_cpu_allowed(p, cpu))
+		cpu = select_fallback_rq(rq->cpu, p);
+	if (cpu == rq->cpu)
 		return rq;
 
-	rq = move_queued_task(rq, rf, p, dest_cpu);
-
-	return rq;
+	return move_queued_task(rq, rf, p, cpu);
 }
 
-/*
- * migration_cpu_stop - this will be executed by a highprio stopper thread
- * and performs thread migration by bumping thread off CPU then
- * 'pushing' onto another runqueue.
- */
+static int migration_cpu_stop(void *data);
+
+/* stop_pending protects the stack-backed request until we hand it off. */
+static void queue_migration_stop(int cpu, struct set_affinity_pending *pending)
+{
+	struct task_struct *p = pending->arg.task;
+	struct rq_flags rf;
+	struct rq *rq;
+
+	while (!stop_one_cpu_nowait(cpu, migration_cpu_stop, &pending->arg,
+				    &pending->stop_work)) {
+		/* The old CPU parked its stopper. Follow a concurrent move. */
+		rq = task_rq_lock(p, &rf);
+		if (cpu != cpu_of(rq)) {
+			cpu = cpu_of(rq);
+			task_rq_unlock(rq, p, &rf);
+			continue;
+		}
+
+		pending->stop_pending = false;
+		if (cpumask_test_cpu(cpu, &p->cpus_allowed))
+			goto done;
+
+		/* Only a switched-out pin guarantees a future restore. */
+		if (p->cpus_ptr != &p->cpus_allowed) {
+			task_rq_unlock(rq, p, &rf);
+			return;
+		}
+
+		/* A sleeper will be placed by its next wakeup. */
+		if (task_running(rq, p) || READ_ONCE(p->state) == TASK_WAKING)
+			pending->result = -EAGAIN;
+		else if (task_on_rq_queued(p)) {
+			update_rq_clock(rq);
+			rq = move_affinity_task(rq, &rf, p, pending->arg.dest_cpu);
+		}
+done:
+		p->migration_pending = NULL;
+		task_rq_unlock(rq, p, &rf);
+		complete_all(&pending->done);
+		return;
+	}
+}
+
 static int migration_cpu_stop(void *data)
 {
 	struct migration_arg *arg = data;
+	struct set_affinity_pending *pending = arg->pending;
 	struct task_struct *p = arg->task;
 	struct rq *rq = this_rq();
+	bool complete = false;
 	struct rq_flags rf;
 
 	/*
 	 * The original target CPU might have gone down and we might
 	 * be on another CPU but it doesn't matter.
 	 */
-	local_irq_disable();
+	local_irq_save(rf.flags);
 	/*
 	 * We need to explicitly wake pending tasks before running
-	 * __migrate_task() such that we will not miss enforcing cpus_allowed
+	 * move_queued_task() so that we will not miss enforcing cpus_ptr
 	 * during wakeups, see set_cpus_allowed_ptr()'s TASK_WAKING test.
 	 */
 	flush_smp_call_function_from_idle();
 
 	raw_spin_lock(&p->pi_lock);
 	rq_lock(rq, &rf);
+
+	/*
+	 * If we were passed a pending, then ->stop_pending was set, thus
+	 * p->migration_pending must have remained stable.
+	 */
+	WARN_ON_ONCE(pending && pending != p->migration_pending);
+
 	/*
 	 * If task_rq(p) != rq, it cannot be migrated here, because we're
 	 * holding rq->lock, if p->on_rq == 0 it cannot get enqueued because
 	 * we're holding p->pi_lock.
 	 */
 	if (task_rq(p) == rq) {
+		if (is_migration_disabled(p))
+			goto out;
+
+		if (pending) {
+			p->migration_pending = NULL;
+			complete = true;
+
+			if (cpumask_test_cpu(task_cpu(p), &p->cpus_allowed))
+				goto out;
+		}
+
 		if (task_on_rq_queued(p)) {
-			update_rq_clock(rq);
-			rq = __migrate_task(rq, &rf, p, arg->dest_cpu);
+			if (pending) {
+				update_rq_clock(rq);
+				rq = move_affinity_task(rq, &rf, p, arg->dest_cpu);
+			} else if (arg->dest_cpu != rq->cpu &&
+				   is_cpu_allowed(p, arg->dest_cpu)) {
+				/* Exec and NUMA moves are destination-specific. */
+				update_rq_clock(rq);
+				rq = move_queued_task(rq, &rf, p, arg->dest_cpu);
+			}
 		} else {
 			p->wake_cpu = arg->dest_cpu;
 		}
-	}
-	rq_unlock(rq, &rf);
-	raw_spin_unlock(&p->pi_lock);
+	} else if (pending) {
+		/*
+		 * This happens when we get migrated between migrate_enable()'s
+		 * preempt_enable() and scheduling the stopper task. At that
+		 * point we're a regular task again and not current anymore.
+		 *
+		 * A !PREEMPT kernel has a giant hole here, which makes it far
+		 * more likely.
+		 */
 
-	local_irq_enable();
+		/*
+		 * The task moved before the stopper got to run. We're holding
+		 * ->pi_lock, so the requested mask is stable. A new temporary
+		 * pin on the destination does not satisfy an affinity request.
+		 */
+		if (cpumask_test_cpu(task_cpu(p), &p->cpus_allowed)) {
+			p->migration_pending = NULL;
+			complete = true;
+			goto out;
+		}
+
+		/*
+		 * When migrate_enable() hits a rq mis-match we can't reliably
+		 * determine is_migration_disabled() and so have to chase after
+		 * it.
+		 */
+		WARN_ON_ONCE(!pending->stop_pending);
+		preempt_disable();
+		task_rq_unlock(rq, p, &rf);
+		queue_migration_stop(task_cpu(p), pending);
+		preempt_enable();
+		return 0;
+	}
+out:
+	if (pending)
+		pending->stop_pending = false;
+	task_rq_unlock(rq, p, &rf);
+
+	if (complete)
+		complete_all(&pending->done);
+
 	return 0;
+}
+
+static int push_cpu_stop(void *arg)
+{
+	struct rq *lowest_rq = NULL, *rq = this_rq();
+	struct task_struct *p = arg;
+
+	raw_spin_lock_irq(&p->pi_lock);
+	raw_spin_lock(&rq->lock);
+
+	if (task_rq(p) != rq || !task_on_rq_queued(p))
+		goto out_unlock;
+
+	if (is_migration_disabled(p)) {
+		p->migration_flags |= MDF_PUSH;
+		goto out_unlock;
+	}
+
+	p->migration_flags &= ~MDF_PUSH;
+
+	if (p->sched_class->find_lock_rq)
+		lowest_rq = p->sched_class->find_lock_rq(p, rq);
+
+	if (!lowest_rq)
+		goto out_unlock;
+
+	if (task_rq(p) == rq && task_on_rq_queued(p) &&
+	    !is_migration_disabled(p) && is_cpu_allowed(p, lowest_rq->cpu)) {
+		deactivate_task(rq, p, 0);
+		set_task_cpu(p, lowest_rq->cpu);
+		activate_task(lowest_rq, p, 0);
+		resched_curr(lowest_rq);
+	}
+
+	double_unlock_balance(rq, lowest_rq);
+
+out_unlock:
+	rq->push_busy = false;
+	raw_spin_unlock(&rq->lock);
+	raw_spin_unlock_irq(&p->pi_lock);
+
+	put_task_struct(p);
+	return 0;
+}
+
+void queue_push_task(struct rq *rq, struct task_struct *p)
+{
+	unsigned long flags;
+
+	if (stop_one_cpu_nowait(rq->cpu, push_cpu_stop, p, &rq->push_work))
+		return;
+
+	raw_spin_lock_irqsave(&rq->lock, flags);
+	rq->push_busy = false;
+	raw_spin_unlock_irqrestore(&rq->lock, flags);
+	put_task_struct(p);
 }
 
 /*
  * sched_class::set_cpus_allowed must do the below, but is not required to
  * actually call this function.
  */
-void set_cpus_allowed_common(struct task_struct *p, const struct cpumask *new_mask)
+void set_cpus_allowed_common(struct task_struct *p,
+			     struct affinity_context *ctx)
 {
+	const struct cpumask *new_mask = ctx->new_mask;
+
+	if (ctx->flags & (SCA_MIGRATE_ENABLE | SCA_MIGRATE_DISABLE)) {
+		p->cpus_ptr = new_mask;
+		return;
+	}
+
 	cpumask_copy(&p->cpus_allowed, new_mask);
 	p->nr_cpus_allowed = cpumask_weight(new_mask);
 }
 
-void do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask)
+static void
+__do_set_cpus_allowed(struct task_struct *p, struct affinity_context *ctx)
 {
 	struct rq *rq = task_rq(p);
 	bool queued, running;
 
 	lockdep_assert_held(&p->pi_lock);
+	lockdep_assert_held(&rq->lock);
+#ifdef CONFIG_SCHED_DEBUG
+	SCHED_WARN_ON((ctx->flags & (SCA_CHECK | SCA_CPUSET)) &&
+		      cpumask_empty(ctx->new_mask));
+	SCHED_WARN_ON(ctx->user_mask && !(ctx->flags & SCA_CHECK));
+	SCHED_WARN_ON((ctx->flags & SCA_MIGRATE_ENABLE) &&
+		      ctx->new_mask != &p->cpus_allowed);
+#endif
 
 	queued = task_on_rq_queued(p);
 	running = task_current(rq, p);
 
-	if (queued) {
-		/*
-		 * Because __kthread_bind() calls this on blocked tasks without
-		 * holding rq->lock.
-		 */
-		lockdep_assert_held(&rq->lock);
+	if (queued)
 		dequeue_task(rq, p, DEQUEUE_SAVE | DEQUEUE_NOCLOCK);
-	}
 	if (running)
 		put_prev_task(rq, p);
 
-	p->sched_class->set_cpus_allowed(p, new_mask);
+	p->sched_class->set_cpus_allowed(p, ctx);
 
 	if (queued)
 		enqueue_task(rq, p, ENQUEUE_RESTORE | ENQUEUE_NOCLOCK);
 	if (running)
 		set_next_task(rq, p);
+}
+
+void do_set_cpus_allowed_locked(struct task_struct *p, const struct cpumask *new_mask)
+{
+	struct affinity_context ac = { .new_mask = new_mask };
+
+	__do_set_cpus_allowed(p, &ac);
+}
+
+void do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask)
+{
+	struct rq_flags rf;
+	struct rq *rq = __task_rq_lock(p, &rf);
+
+	update_rq_clock(rq);
+	do_set_cpus_allowed_locked(p, new_mask);
+	__task_rq_unlock(rq, &rf);
+}
+
+/*
+ * This function is wildly self concurrent; here be dragons.
+ *
+ *
+ * When given a valid mask, __set_cpus_allowed_ptr() must block until the
+ * designated task is enqueued on an allowed CPU. If that task is currently
+ * running, we have to kick it out using the CPU stopper.
+ *
+ * Migrate-Disable comes along and tramples all over our nice sandcastle.
+ * Consider:
+ *
+ *     Initial conditions: P0->cpus_allowed = [0, 1]
+ *
+ *     P0@CPU0                  P1
+ *
+ *     migrate_disable();
+ *     <preempted>
+ *                              set_cpus_allowed_ptr(P0, [1]);
+ *
+ * P1 *cannot* return from this set_cpus_allowed_ptr() call until P0 executes
+ * its outermost migrate_enable() (i.e. it exits its Migrate-Disable region).
+ * This means we need the following scheme:
+ *
+ *     P0@CPU0                  P1
+ *
+ *     migrate_disable();
+ *     <preempted>
+ *                              set_cpus_allowed_ptr(P0, [1]);
+ *                                <blocks>
+ *     <resumes>
+ *     migrate_enable();
+ *       __set_cpus_allowed_ptr();
+ *       <wakes local stopper>
+ *                         `--> <woken on migration completion>
+ *
+ * Now the fun stuff: there may be several P1-like tasks, i.e. multiple
+ * concurrent set_cpus_allowed_ptr(P0, [*]) calls. CPU affinity changes of any
+ * task p are serialized by p->pi_lock, which we can leverage: the one that
+ * should come into effect at the end of the Migrate-Disable region is the last
+ * one. This means we only need to track a single cpumask (i.e. p->cpus_allowed),
+ * but we still need to properly signal those waiting tasks at the appropriate
+ * moment.
+ *
+ * This is implemented using struct set_affinity_pending. The first
+ * __set_cpus_allowed_ptr() caller within a given Migrate-Disable region will
+ * setup an instance of that struct and install it on the targeted task_struct.
+ * Any and all further callers will reuse that instance. Those then wait for
+ * a completion signaled at the tail of the CPU stopper callback (1), triggered
+ * on the end of the Migrate-Disable region (i.e. outermost migrate_enable()).
+ *
+ *
+ * (1) In the cases covered above. There is one more where the completion is
+ * signaled within affine_move_task() itself: when a subsequent affinity request
+ * occurs after the stopper bailed out due to the targeted task still being
+ * Migrate-Disable. Consider:
+ *
+ *     Initial conditions: P0->cpus_allowed = [0, 1]
+ *
+ *     CPU0		  P1				P2
+ *     <P0>
+ *       migrate_disable();
+ *       <preempted>
+ *                        set_cpus_allowed_ptr(P0, [1]);
+ *                          <blocks>
+ *     <migration/0>
+ *       migration_cpu_stop()
+ *         is_migration_disabled()
+ *           <bails>
+ *                                                       set_cpus_allowed_ptr(P0, [0, 1]);
+ *                                                         <signal completion>
+ *                          <awakes>
+ *
+ * Note that the above is safe vs a concurrent migrate_enable(), as any
+ * pending affinity completion is preceded by an uninstallation of
+ * p->migration_pending done with p->pi_lock held.
+ */
+static int affine_move_task(struct rq *rq, struct task_struct *p, struct rq_flags *rf,
+			    int dest_cpu, unsigned int flags)
+{
+	struct set_affinity_pending my_pending = { }, *pending = NULL;
+	bool stop_pending, complete = false;
+	int result;
+
+	/* Can the task run on the task's current CPU? If so, we're done */
+	if (cpumask_test_cpu(task_cpu(p), &p->cpus_allowed)) {
+		struct task_struct *push_task = NULL;
+
+		if ((flags & SCA_MIGRATE_ENABLE) &&
+		    (p->migration_flags & MDF_PUSH) && !rq->push_busy) {
+			rq->push_busy = true;
+			get_task_struct(p);
+			push_task = p;
+		}
+
+		/*
+		 * If there are pending waiters, but no pending stop_work,
+		 * then complete now.
+		 */
+		pending = p->migration_pending;
+		if (pending && !pending->stop_pending) {
+			p->migration_pending = NULL;
+			complete = true;
+		}
+
+		preempt_disable();
+		task_rq_unlock(rq, p, rf);
+		if (push_task)
+			queue_push_task(rq, push_task);
+		preempt_enable();
+
+		if (complete)
+			complete_all(&pending->done);
+
+		return 0;
+	}
+
+	if (!(flags & SCA_MIGRATE_ENABLE)) {
+		/* serialized by p->pi_lock */
+		if (!p->migration_pending) {
+			/* Install the request */
+			refcount_set(&my_pending.refs, 1);
+			init_completion(&my_pending.done);
+			my_pending.arg = (struct migration_arg) {
+				.task = p,
+				.dest_cpu = dest_cpu,
+				.pending = &my_pending,
+			};
+
+			p->migration_pending = &my_pending;
+		} else {
+			pending = p->migration_pending;
+#ifdef CONFIG_SCHED_DEBUG
+			SCHED_WARN_ON(pending->arg.task != p);
+			SCHED_WARN_ON(!refcount_read(&pending->refs));
+#endif
+			refcount_inc(&pending->refs);
+			/*
+			 * Affinity has changed, but we've already installed a
+			 * pending. migration_cpu_stop() *must* see this, else
+			 * we risk a completion of the pending despite having a
+			 * task on a disallowed CPU.
+			 *
+			 * Serialized by p->pi_lock, so this is safe.
+			 */
+			pending->arg.dest_cpu = dest_cpu;
+		}
+	}
+	pending = p->migration_pending;
+	/*
+	 * - !MIGRATE_ENABLE:
+	 *   we'll have installed a pending if there wasn't one already.
+	 *
+	 * - MIGRATE_ENABLE:
+	 *   we're here because the current CPU isn't matching anymore,
+	 *   the only way that can happen is because of a concurrent
+	 *   set_cpus_allowed_ptr() call, which should then still be
+	 *   pending completion.
+	 *
+	 * Either way, we really should have a @pending here.
+	 */
+	if (WARN_ON_ONCE(!pending)) {
+		task_rq_unlock(rq, p, rf);
+		return -EINVAL;
+	}
+
+	if (task_running(rq, p) || READ_ONCE(p->state) == TASK_WAKING) {
+		/*
+		 * MIGRATE_ENABLE gets here because 'p == current', but for
+		 * anything else we cannot do is_migration_disabled(), punt
+		 * and have the stopper function handle it all race-free.
+		 */
+		stop_pending = pending->stop_pending;
+		if (!stop_pending)
+			pending->stop_pending = true;
+
+		if (flags & SCA_MIGRATE_ENABLE)
+			p->migration_flags &= ~MDF_PUSH;
+
+		preempt_disable();
+		task_rq_unlock(rq, p, rf);
+		if (!stop_pending)
+			queue_migration_stop(cpu_of(rq), pending);
+		preempt_enable();
+
+		if (flags & SCA_MIGRATE_ENABLE)
+			return 0;
+	} else {
+		if (!is_migration_disabled(p)) {
+			if (task_on_rq_queued(p))
+				rq = move_affinity_task(rq, rf, p, dest_cpu);
+
+			if (!pending->stop_pending) {
+				p->migration_pending = NULL;
+				complete = true;
+			}
+		}
+		task_rq_unlock(rq, p, rf);
+
+		if (complete)
+			complete_all(&pending->done);
+	}
+
+	wait_for_completion(&pending->done);
+	result = pending->result;
+
+	if (refcount_dec_and_test(&pending->refs))
+		wake_up_var(&pending->refs); /* No UaF, just an address */
+
+	/*
+	 * Block the original owner of &pending until all subsequent callers
+	 * have seen the completion and decremented the refcount
+	 */
+	wait_var_event(&my_pending.refs, !refcount_read(&my_pending.refs));
+
+	WARN_ON_ONCE(my_pending.stop_pending);
+
+	return result;
+}
+
+/* Publish in affinity order, not in stopper completion order. */
+static void save_user_cpus(struct task_struct *p, const struct cpumask *mask)
+{
+	lockdep_assert_held(&p->pi_lock);
+	if (mask && !(p->flags & PF_KTHREAD))
+		cpumask_and(&p->cpus_requested, mask, cpu_possible_mask);
 }
 
 /*
@@ -1962,19 +2511,30 @@ void do_set_cpus_allowed(struct task_struct *p, const struct cpumask *new_mask)
  * call is not atomic; no spinlocks may be held.
  */
 static int __set_cpus_allowed_ptr(struct task_struct *p,
-				  const struct cpumask *new_mask, bool check)
+				  struct affinity_context *ctx)
 {
 	const struct cpumask *cpu_valid_mask = cpu_active_mask;
+	const struct cpumask *new_mask = ctx->new_mask;
+	unsigned int flags = ctx->flags;
 	unsigned int dest_cpu;
 	struct rq_flags rf;
 	struct rq *rq;
 	int ret = 0;
+	bool unchanged = false;
+
 	rq = task_rq_lock(p, &rf);
 	update_rq_clock(rq);
 
-	if (p->flags & PF_KTHREAD) {
+	if (p->flags & PF_KTHREAD || is_migration_disabled(p)) {
 		/*
-		 * Kernel threads are allowed on online && !active CPUs
+		 * Kernel threads are allowed on online && !active CPUs,
+		 * however, during cpu-hot-unplug, even these might get pushed
+		 * away if not KTHREAD_IS_PER_CPU.
+		 *
+		 * Specifically, migration_disabled() tasks must not fail the
+		 * cpumask_any_and_distribute() pick below, esp. so on
+		 * SCA_MIGRATE_ENABLE, otherwise we'll not call
+		 * set_cpus_allowed_common() and actually reset p->cpus_ptr.
 		 */
 		cpu_valid_mask = cpu_online_mask;
 	}
@@ -1983,46 +2543,71 @@ static int __set_cpus_allowed_ptr(struct task_struct *p,
 	 * Must re-check here, to close a race against __kthread_bind(),
 	 * sched_setaffinity() is not guaranteed to observe the flag.
 	 */
-	if (check && (p->flags & PF_NO_SETAFFINITY)) {
+	if ((flags & SCA_CHECK) && (p->flags & PF_NO_SETAFFINITY)) {
 		ret = -EINVAL;
 		goto out;
 	}
 
-	if (cpumask_equal(&p->cpus_allowed, new_mask))
-		goto out;
-	dest_cpu = cpumask_any_and(cpu_valid_mask, new_mask);
-	if (dest_cpu >= nr_cpu_ids) {
+#ifdef CONFIG_CPUSETS
+	/* Never restrict forced migrations or deadline bandwidth transfers. */
+	if ((flags & SCA_CPUSET) && !(p->flags & PF_KTHREAD) &&
+	    !(task_has_dl_policy(p) && dl_bandwidth_enabled()) &&
+	    cpumask_and(&rq->cpuset_mask, new_mask, &p->cpus_requested) &&
+	    cpumask_intersects(&rq->cpuset_mask, cpu_active_mask))
+		new_mask = &rq->cpuset_mask;
+#endif
+
+	if (!(flags & SCA_MIGRATE_ENABLE)) {
+		/* Equal masks can still have an outstanding or rejected move. */
+		unchanged = cpumask_equal(&p->cpus_allowed, new_mask);
+		if (unchanged && (cpumask_test_cpu(task_cpu(p), new_mask) ||
+				  (!p->migration_pending && !is_migration_disabled(p) &&
+				   !task_on_rq_queued(p) &&
+				   READ_ONCE(p->state) != TASK_WAKING))) {
+			save_user_cpus(p, ctx->user_mask);
+			goto out;
+		}
+
+		if (WARN_ON_ONCE(p == current &&
+				 is_migration_disabled(p) &&
+				 !cpumask_test_cpu(task_cpu(p), new_mask))) {
+			ret = -EBUSY;
+			goto out;
+		}
+	}
+
+	/*
+	 * Picking a ~random cpu helps in cases where we are changing affinity
+	 * for groups of tasks (ie. cpuset), so that load balancing is not
+	 * immediately required to distribute the tasks within their new mask.
+	 */
+	dest_cpu = cpumask_any_and_distribute(cpu_valid_mask, new_mask);
+	if (dest_cpu >= nr_cpu_ids && !(flags & SCA_MIGRATE_ENABLE)) {
 		ret = -EINVAL;
 		goto out;
 	}
-	do_set_cpus_allowed(p, new_mask);
 
-	if (p->flags & PF_KTHREAD) {
+	save_user_cpus(p, ctx->user_mask);
+	if (!unchanged) {
+		/* Do not expose rq scratch space to the caller. */
+		struct affinity_context ac = *ctx;
+
+		ac.new_mask = new_mask;
+		__do_set_cpus_allowed(p, &ac);
+	}
+	if (unlikely(dest_cpu >= nr_cpu_ids)) {
 		/*
-		 * For kernel threads that do indeed end up on online &&
-		 * !active we want to ensure they are strict per-CPU threads.
+		 * The last requested CPU went offline while we were pinned.
+		 * Restore cpus_ptr before relaxing the stored affinity and
+		 * resolving the pending request, even if we can stay here.
 		 */
-		WARN_ON(cpumask_intersects(new_mask, cpu_online_mask) &&
-			!cpumask_intersects(new_mask, cpu_active_mask) &&
-			p->nr_cpus_allowed != 1);
+		dest_cpu = select_fallback_rq(task_cpu(p), p);
+		if (p->migration_pending)
+			p->migration_pending->arg.dest_cpu = dest_cpu;
 	}
 
-	/* Can the task run on the task's current CPU? If so, we're done */
-	if (cpumask_test_cpu(task_cpu(p), new_mask))
-		goto out;
-	if (task_running(rq, p) || p->state == TASK_WAKING) {
-		struct migration_arg arg = { p, dest_cpu };
-		/* Need help from migration thread: drop lock and wait. */
-		task_rq_unlock(rq, p, &rf);
-		stop_one_cpu(cpu_of(rq), migration_cpu_stop, &arg);
-		return 0;
-	} else if (task_on_rq_queued(p)) {
-		/*
-		 * OK, since we're going to drop the lock immediately
-		 * afterwards anyway.
-		 */
-		rq = move_queued_task(rq, &rf, p, dest_cpu);
-	}
+	return affine_move_task(rq, p, &rf, dest_cpu, flags);
+
 out:
 	task_rq_unlock(rq, p, &rf);
 
@@ -2031,9 +2616,23 @@ out:
 
 int set_cpus_allowed_ptr(struct task_struct *p, const struct cpumask *new_mask)
 {
-	return __set_cpus_allowed_ptr(p, new_mask, false);
+	struct affinity_context ac = { .new_mask = new_mask };
+
+	return __set_cpus_allowed_ptr(p, &ac);
 }
 EXPORT_SYMBOL_GPL(set_cpus_allowed_ptr);
+
+#ifdef CONFIG_CPUSETS
+int set_cpus_allowed_cpuset(struct task_struct *p, const struct cpumask *mask)
+{
+	struct affinity_context ac = {
+		.new_mask = mask,
+		.flags = SCA_CPUSET,
+	};
+
+	return __set_cpus_allowed_ptr(p, &ac);
+}
+#endif
 
 void set_task_cpu(struct task_struct *p, unsigned int new_cpu)
 {
@@ -2074,6 +2673,7 @@ void set_task_cpu(struct task_struct *p, unsigned int new_cpu)
 	WARN_ON_ONCE(!cpu_online(new_cpu));
 #endif
 
+	SCHED_WARN_ON(is_migration_disabled(p));
 	trace_sched_migrate_task(p, new_cpu);
 
 	if (task_cpu(p) != new_cpu) {
@@ -2144,10 +2744,10 @@ static int migrate_swap_stop(void *data)
 	if (task_cpu(arg->src_task) != arg->src_cpu)
 		goto unlock;
 
-	if (!cpumask_test_cpu(arg->dst_cpu, &arg->src_task->cpus_allowed))
+	if (!cpumask_test_cpu(arg->dst_cpu, arg->src_task->cpus_ptr))
 		goto unlock;
 
-	if (!cpumask_test_cpu(arg->src_cpu, &arg->dst_task->cpus_allowed))
+	if (!cpumask_test_cpu(arg->src_cpu, arg->dst_task->cpus_ptr))
 		goto unlock;
 
 	__migrate_swap_task(arg->src_task, arg->dst_cpu);
@@ -2189,10 +2789,10 @@ int migrate_swap(struct task_struct *cur, struct task_struct *p,
 	if (!cpu_active(arg.src_cpu) || !cpu_active(arg.dst_cpu))
 		goto out;
 
-	if (!cpumask_test_cpu(arg.dst_cpu, &arg.src_task->cpus_allowed))
+	if (!cpumask_test_cpu(arg.dst_cpu, arg.src_task->cpus_ptr))
 		goto out;
 
-	if (!cpumask_test_cpu(arg.src_cpu, &arg.dst_task->cpus_allowed))
+	if (!cpumask_test_cpu(arg.src_cpu, arg.dst_task->cpus_ptr))
 		goto out;
 
 	trace_sched_swap_numa(cur, arg.src_cpu, p, arg.dst_cpu);
@@ -2238,7 +2838,7 @@ void sched_migrate_to_cpumask_end(const struct cpumask *old_mask,
 
 		raw_spin_lock(&rq->lock);
 		update_rq_clock(rq);
-		do_set_cpus_allowed(p, old_mask);
+		do_set_cpus_allowed_locked(p, old_mask);
 		raw_spin_unlock(&rq->lock);
 	}
 	raw_spin_unlock_irq(&p->pi_lock);
@@ -2424,14 +3024,14 @@ static int select_fallback_rq(int cpu, struct task_struct *p)
 		for_each_cpu(dest_cpu, nodemask) {
 			if (!cpu_active(dest_cpu))
 				continue;
-			if (cpumask_test_cpu(dest_cpu, &p->cpus_allowed))
+			if (is_cpu_allowed(p, dest_cpu))
 				return dest_cpu;
 		}
 	}
 
 	for (;;) {
 		/* Any allowed, online CPU? */
-		for_each_cpu(dest_cpu, &p->cpus_allowed) {
+		for_each_cpu(dest_cpu, p->cpus_ptr) {
 			if (!is_cpu_allowed(p, dest_cpu))
 				continue;
 			goto out;
@@ -2447,7 +3047,7 @@ static int select_fallback_rq(int cpu, struct task_struct *p)
 			}
 			/* Fall-through */
 		case possible:
-			do_set_cpus_allowed(p, cpu_possible_mask);
+			do_set_cpus_allowed_locked(p, cpu_possible_mask);
 			state = fail;
 			break;
 
@@ -2474,7 +3074,7 @@ out:
 }
 
 /*
- * The caller (fork, wakeup) owns p->pi_lock, ->cpus_allowed is stable.
+ * The caller (fork, wakeup) owns p->pi_lock, ->cpus_ptr is stable.
  */
 static inline
 int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
@@ -2482,16 +3082,16 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
 
 	lockdep_assert_held(&p->pi_lock);
 
-	if (p->nr_cpus_allowed > 1) {
+	if (p->nr_cpus_allowed > 1 && !is_migration_disabled(p)) {
 		cpu = p->sched_class->select_task_rq(p, cpu, *wake_flags);
 		*wake_flags |= WF_RQ_SELECTED;
 	} else {
-		cpu = cpumask_any(&p->cpus_allowed);
+		cpu = cpumask_any(p->cpus_ptr);
 	}
 
 	/*
 	 * In order not to call set_task_cpu() on a blocking task we need
-	 * to rely on ttwu() to place the task on a valid ->cpus_allowed
+	 * to rely on ttwu() to place the task on a valid ->cpus_ptr
 	 * CPU.
 	 *
 	 * Since this is common to all placement strategies, this lives here.
@@ -2499,8 +3099,15 @@ int select_task_rq(struct task_struct *p, int cpu, int *wake_flags)
 	 * [ this allows ->select_task() to simply return task_cpu(p) and
 	 *   not worry about this generic constraint ]
 	 */
-	if (unlikely(!is_cpu_allowed(p, cpu)))
+	if (unlikely(!is_cpu_allowed(p, cpu))) {
+		struct rq_flags rf;
+		struct rq *rq = __task_rq_lock(p, &rf);
+
+		/* Fallback can replace the affinity mask. */
+		update_rq_clock(rq);
 		cpu = select_fallback_rq(task_cpu(p), p);
+		__task_rq_unlock(rq, &rf);
+	}
 
 	return cpu;
 }
@@ -2537,10 +3144,12 @@ void sched_set_stop_task(int cpu, struct task_struct *stop)
 
 #else
 
+static inline void migrate_disable_switch(struct rq *rq, struct task_struct *p) { }
+
 static inline int __set_cpus_allowed_ptr(struct task_struct *p,
-					 const struct cpumask *new_mask, bool check)
+					 struct affinity_context *ctx)
 {
-	return set_cpus_allowed_ptr(p, new_mask);
+	return set_cpus_allowed_ptr(p, ctx->new_mask);
 }
 
 #endif /* CONFIG_SMP */
@@ -2584,34 +3193,21 @@ ttwu_stat(struct task_struct *p, int cpu, int wake_flags)
 		__schedstat_inc(p->se.statistics.nr_wakeups_sync);
 }
 
-/*
- * Mark the task runnable and perform wakeup-preemption.
- */
-static void ttwu_do_wakeup(struct rq *rq, struct task_struct *p, int wake_flags,
-			   struct rq_flags *rf)
+/* A delayed sleeper can migrate before it wakes up. */
+static inline void sched_iowait_end(struct task_struct *p)
 {
-	check_preempt_curr(rq, p, wake_flags);
+	if (p->iowait_cpu < 0)
+		return;
 
-	if (p->in_iowait && p->iowait_started) {
-		delayacct_blkio_end(p);
-		atomic_dec(&cpu_rq(p->iowait_cpu)->nr_iowait);
-		p->iowait_started = 0;
-	}
+	delayacct_blkio_end(p);
+	atomic_dec(&cpu_rq(p->iowait_cpu)->nr_iowait);
+	p->iowait_cpu = -1;
+}
 
-	p->state = TASK_RUNNING;
+static inline void ttwu_do_wakeup(struct task_struct *p)
+{
+	WRITE_ONCE(p->state, TASK_RUNNING);
 	trace_sched_wakeup(p);
-
-#ifdef CONFIG_SMP
-	if (p->sched_class->task_woken) {
-		/*
-		 * Our task @p is fully woken up and running; so its safe to
-		 * drop the rq->lock, hereafter rq is only used for statistics.
-		 */
-		rq_unpin_lock(rq, rf);
-		p->sched_class->task_woken(rq, p);
-		rq_repin_lock(rq, rf);
-	}
-#endif
 }
 
 void update_rq_avg_idle(struct rq *rq)
@@ -2653,16 +3249,25 @@ ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
 		en_flags |= ENQUEUE_MIGRATED;
 #endif
 	activate_task(rq, p, en_flags);
-	ttwu_do_wakeup(rq, p, wake_flags, rf);
+	check_preempt_curr(rq, p, wake_flags);
+	sched_iowait_end(p);
+	ttwu_do_wakeup(p);
+
+#ifdef CONFIG_SMP
+	if (p->sched_class->task_woken) {
+		/* The task is fully awake; the callback may drop rq->lock. */
+		rq_unpin_lock(rq, rf);
+		p->sched_class->task_woken(rq, p);
+		rq_repin_lock(rq, rf);
+	}
+#endif
 }
 
 /*
- * Called in case the task @p isn't fully descheduled from its runqueue,
- * in this case we must do a remote wakeup. Its a 'light' wakeup though,
- * since all we need to do is flip p->state to TASK_RUNNING, since
- * the task is still ->on_rq.
+ * A task still on its runqueue needs no activation. Recheck under
+ * rq->lock because it may have finished blocking since we saw ->on_rq.
  */
-static int ttwu_remote(struct task_struct *p, int wake_flags)
+static int ttwu_runnable(struct task_struct *p, int wake_flags)
 {
 	struct rq_flags rf;
 	struct rq *rq;
@@ -2678,17 +3283,11 @@ static int ttwu_remote(struct task_struct *p, int wake_flags)
 			 * When on_rq && !on_cpu the task is preempted, see if
 			 * it should preempt the task that is current now.
 			 */
-			check_preempt_curr(rq, p, wake_flags);
+			check_preempt_curr(rq, p, wake_flags | WF_TTWU_RQ);
 		}
 
-		if (p->in_iowait && p->iowait_started) {
-			delayacct_blkio_end(p);
-			atomic_dec(&cpu_rq(p->iowait_cpu)->nr_iowait);
-			p->iowait_started = 0;
-		}
-
-		p->state = TASK_RUNNING;
-		trace_sched_wakeup(p);
+		sched_iowait_end(p);
+		ttwu_do_wakeup(p);
 		ret = 1;
 	}
 	__task_rq_unlock(rq, &rf);
@@ -2708,12 +3307,6 @@ void sched_ttwu_pending(void *arg)
 	if (!llist)
 		return;
 
-	/*
-	 * rq::ttwu_pending racy indication of out-standing wakeups.
-	 * Races such that false-negatives are possible, since they
-	 * are shorter lived that false-positives would be.
-	 */
-	WRITE_ONCE(rq->ttwu_pending, 0);
 
 	rq_lock_irqsave(rq, &rf);
 	update_rq_clock(rq);
@@ -2728,6 +3321,8 @@ void sched_ttwu_pending(void *arg)
 		ttwu_do_activate(rq, p, p->sched_remote_wakeup ? WF_MIGRATED : 0, &rf);
 	}
 
+	/* Keep idle_cpu() from seeing an empty rq before activation. */
+	WRITE_ONCE(rq->ttwu_pending, 0);
 	rq_unlock_irqrestore(rq, &rf);
 }
 #endif
@@ -2746,7 +3341,7 @@ void send_call_function_single_ipi(int cpu)
 /*
  * Queue a task on the target CPUs wake_list and wake the CPU via IPI if
  * necessary. The wakee CPU on receipt of the IPI will queue the task
- * via sched_ttwu_wakeup() for activation so the wakee incurs the cost
+ * via sched_ttwu_pending() for activation so the wakee incurs the cost
  * of the wakeup instead of the waker.
  */
 static void __ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
@@ -2802,33 +3397,37 @@ bool cpus_share_resources(int this_cpu, int that_cpu)
 }
 
 #if SCHED_FEAT_TTWU_QUEUE
-static inline bool ttwu_queue_cond(int cpu, int wake_flags)
+static inline bool ttwu_queue_cond(struct task_struct *p, int cpu)
 {
+	int this_cpu = smp_processor_id();
+
+	/* Stopper wakeups must not depend on the target servicing an IPI. */
+	if (p->sched_class == &stop_sched_class)
+		return false;
+
+	/* The descheduling CPU may be going offline or no longer allowed. */
+	if (!cpu_active(cpu) || !cpumask_test_cpu(cpu, p->cpus_ptr))
+		return false;
 	/*
 	 * If the CPU does not share cache, then queue the task on the
 	 * remote rqs wakelist to avoid accessing remote data.
 	 */
-	if (!cpus_share_cache(smp_processor_id(), cpu))
+	if (!cpus_share_cache(this_cpu, cpu))
 		return true;
+
+	if (cpu == this_cpu)
+		return false;
 
 	/*
-	 * If the task is descheduling and the only running task on the
-	 * CPU then use the wakelist to offload the task activation to
-	 * the soon-to-be-idle CPU as the current CPU is likely busy.
-	 * nr_running is checked to avoid unnecessary task stacking.
+	 * Offload to an idle or soon-to-be-idle CPU. Even if p is still
+	 * on_cpu, it has already been dequeued and is not in nr_running.
 	 */
-	if ((wake_flags & WF_ON_RQ) && cpu_rq(cpu)->nr_running <= 1)
-		return true;
-
-	return false;
+	return !READ_ONCE(cpu_rq(cpu)->nr_running);
 }
 
 static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
 {
-	if (sched_feat(TTWU_QUEUE) && ttwu_queue_cond(cpu, wake_flags)) {
-		if (WARN_ON_ONCE(cpu == smp_processor_id()))
-			return false;
-
+	if (sched_feat(TTWU_QUEUE) && ttwu_queue_cond(p, cpu)) {
 		sched_clock_cpu(cpu); /* Sync clocks across CPUs */
 		__ttwu_queue_wakelist(p, cpu, wake_flags);
 		return true;
@@ -2844,17 +3443,22 @@ static void ttwu_queue(struct task_struct *p, int cpu, int wake_flags)
 	struct rq *rq = cpu_rq(cpu);
 	struct rq_flags rf;
 
-#if defined(CONFIG_SMP)
-#if SCHED_FEAT_TTWU_QUEUE
+#if defined(CONFIG_SMP) && SCHED_FEAT_TTWU_QUEUE
 	if (ttwu_queue_wakelist(p, cpu, wake_flags))
 		return;
-#endif
 #endif
 
 	rq_lock(rq, &rf);
 	update_rq_clock(rq);
 	ttwu_do_activate(rq, p, wake_flags, &rf);
 	rq_unlock(rq, &rf);
+}
+
+static __always_inline bool
+ttwu_state_match(struct task_struct *p, unsigned int state, int *success)
+{
+	*success = !!(READ_ONCE(p->state) & state);
+	return *success;
 }
 
 /*
@@ -2973,7 +3577,7 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		/*
 		 * We're waking current, this means 'p->on_rq' and 'task_cpu(p)
 		 * == smp_processor_id()'. Together this means we can special
-		 * case the whole 'p->on_rq && ttwu_remote()' case below
+		 * case the whole 'p->on_rq && ttwu_runnable()' case below
 		 * without taking any locks.
 		 *
 		 * Specifically, given current runs ttwu() we must be before
@@ -2986,13 +3590,11 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 		 *    it disabling IRQs (this allows not taking ->pi_lock).
 		 */
 		SCHED_WARN_ON(p->se.sched_delayed);
-		if (!(p->state & state))
+		if (!ttwu_state_match(p, state, &success))
 			goto out;
 
-		success = 1;
 		trace_sched_waking(p);
-		p->state = TASK_RUNNING;
-		trace_sched_wakeup(p);
+		ttwu_do_wakeup(p);
 		goto out;
 	}
 
@@ -3004,13 +3606,10 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	 */
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
 	smp_mb__after_spinlock();
-	if (!(p->state & state))
+	if (!ttwu_state_match(p, state, &success))
 		goto unlock;
 
 	trace_sched_waking(p);
-
-	/* We're going to change ->state: */
-	success = 1;
 
 	/*
 	 * Ensure we load p->on_rq _after_ p->state, otherwise it would
@@ -3036,11 +3635,8 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	 */
 	smp_rmb();
 	if (READ_ONCE(p->on_rq)) {
-		if (ttwu_remote(p, wake_flags))
+		if (ttwu_runnable(p, wake_flags))
 			goto unlock;
-	        if (p->state & TASK_UNINTERRUPTIBLE)
-        	        trace_sched_blocked_reason(p);
-
 	} else {
 #ifdef CONFIG_SMP
 		/*
@@ -3071,6 +3667,9 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 #endif
 	}
 
+	if (READ_ONCE(p->state) & TASK_UNINTERRUPTIBLE)
+		trace_sched_blocked_reason(p);
+
 #ifdef CONFIG_SMP
 	/*
 	 * We're doing the wakeup (@success == 1), they did a dequeue (p->on_rq
@@ -3078,7 +3677,7 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	 * TASK_WAKING such that we can unlock p->pi_lock before doing the
 	 * enqueue, such as ttwu_queue_wakelist().
 	 */
-	p->state = TASK_WAKING;
+	WRITE_ONCE(p->state, TASK_WAKING);
 
 #if SCHED_FEAT_TTWU_QUEUE
 	/*
@@ -3101,7 +3700,7 @@ try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 	 * scheduling.
 	 */
 	if (smp_load_acquire(&p->on_cpu) &&
-	    ttwu_queue_wakelist(p, task_cpu(p), wake_flags | WF_ON_RQ))
+	    ttwu_queue_wakelist(p, task_cpu(p), wake_flags))
 		goto unlock;
 #endif
 
@@ -3158,10 +3757,9 @@ int task_call_func(struct task_struct *p, task_call_f func, void *arg)
 	struct rq_flags rf;
 	int ret;
 
-
 	raw_spin_lock_irqsave(&p->pi_lock, rf.flags);
 
-	state = p->state;
+	state = READ_ONCE(p->state);
 
 	/*
 	 * Ensure we load p->on_rq after p->__state, otherwise it would be
@@ -3176,8 +3774,15 @@ int task_call_func(struct task_struct *p, task_call_f func, void *arg)
 	 * the task is blocked. Make sure to check @state since ttwu() can drop
 	 * locks at the end, see ttwu_queue_wakelist().
 	 */
-	if (state == TASK_RUNNING || state == TASK_WAKING || p->on_rq)
+	if (state == TASK_RUNNING || state == TASK_WAKING || READ_ONCE(p->on_rq))
 		rq = __task_rq_lock(p, &rf);
+#ifdef CONFIG_SMP
+	else {
+		/* Dequeue precedes the final switch-out in __schedule(). */
+		smp_rmb();
+		smp_cond_load_acquire(&p->on_cpu, !VAL);
+	}
+#endif
 
 	/*
 	 * At this point the task is pinned; either:
@@ -3260,7 +3865,14 @@ int wake_up_state(struct task_struct *p, unsigned int state)
  */
 static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 {
+	p->cpus_ptr = &p->cpus_allowed;
+#ifdef CONFIG_SMP
+	p->migration_disabled = 0;
+	p->migration_flags = 0;
+	p->migration_pending = NULL;
+#endif
 	p->on_rq			= 0;
+	p->iowait_cpu			= -1;
 
 	p->se.on_rq			= 0;
 	p->se.exec_start		= 0;
@@ -3453,7 +4065,6 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 			p->static_prio = NICE_TO_PRIO(0);
 
 		p->prio = p->normal_prio = p->static_prio;
-		set_load_weight(p, false);
 		p->se.custom_slice = 0;
 		p->se.slice = sysctl_sched_base_slice;
 
@@ -3471,6 +4082,8 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 	else
 		p->sched_class = &fair_sched_class;
 
+	/* The copied load weight can still contain the parent's PI boost. */
+	set_load_weight(p, false, p->static_prio);
 	init_entity_runnable_average(&p->se);
 
 #ifdef CONFIG_SCHED_INFO
@@ -3488,15 +4101,33 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 	return 0;
 }
 
-void sched_cgroup_fork(struct task_struct *p)
+void sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *args)
 {
 	unsigned long flags;
+
+#ifdef CONFIG_SMP
+	/* Inherit one affinity update, never a temporary migration pin. */
+	raw_spin_lock_irqsave(&current->pi_lock, flags);
+	cpumask_copy(&p->cpus_allowed, &current->cpus_allowed);
+	cpumask_copy(&p->cpus_requested, &current->cpus_requested);
+	p->nr_cpus_allowed = current->nr_cpus_allowed;
+	raw_spin_unlock_irqrestore(&current->pi_lock, flags);
+#endif
 
 	/*
 	 * Because we're not yet on the pid-hash, p->pi_lock isn't strictly
 	 * required yet, but lockdep gets upset if rules are violated.
 	 */
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
+#ifdef CONFIG_CGROUP_SCHED
+	{
+		struct task_group *tg;
+
+		tg = container_of(args->cset->subsys[cpu_cgrp_id],
+				  struct task_group, css);
+		p->sched_task_group = autogroup_task_group(p, tg);
+	}
+#endif
 	rseq_migrate(p);
 	/*
 	 * We're setting the CPU for the first time, we don't migrate,
@@ -3713,20 +4344,46 @@ static void do_balance_callbacks(struct rq *rq, struct callback_head *head)
 	}
 }
 
-static inline struct callback_head *splice_balance_callbacks(struct rq *rq)
+#ifdef CONFIG_HOTPLUG_CPU
+static void balance_push(struct rq *rq);
+
+/* Persistent marker, never detached or linked into a normal callback list. */
+struct callback_head balance_push_callback;
+#endif
+
+static inline struct callback_head *
+__splice_balance_callbacks(struct rq *rq, bool split)
 {
 	struct callback_head *head = rq->balance_callback;
 
 	lockdep_assert_held(&rq->lock);
-	if (head)
-		rq->balance_callback = NULL;
-
+	if (!head)
+		return NULL;
+#ifdef CONFIG_HOTPLUG_CPU
+	/* A split unlock/relock must leave the push marker on the rq. */
+	if (unlikely(head == &balance_push_callback))
+		return split ? NULL : head;
+#endif
+	rq->balance_callback = NULL;
 	return head;
+}
+
+static inline struct callback_head *splice_balance_callbacks(struct rq *rq)
+{
+	return __splice_balance_callbacks(rq, true);
 }
 
 static void __balance_callbacks(struct rq *rq)
 {
-	do_balance_callbacks(rq, splice_balance_callbacks(rq));
+	struct callback_head *head = __splice_balance_callbacks(rq, false);
+
+#ifdef CONFIG_HOTPLUG_CPU
+	if (unlikely(head == &balance_push_callback)) {
+		balance_push(rq);
+		return;
+	}
+#endif
+	do_balance_callbacks(rq, head);
 }
 
 static inline void balance_callbacks(struct rq *rq, struct callback_head *head)
@@ -4133,6 +4790,8 @@ void sched_exec(void)
 	int dest_cpu;
 
 	raw_spin_lock_irqsave(&p->pi_lock, flags);
+	if (is_migration_disabled(p))
+		goto unlock;
 	dest_cpu = p->sched_class->select_task_rq(p, task_cpu(p), WF_EXEC);
 	if (dest_cpu == smp_processor_id())
 		goto unlock;
@@ -4651,6 +5310,7 @@ static void __sched notrace __schedule(bool preempt)
 
 	local_irq_disable();
 	rcu_note_context_switch(preempt);
+	migrate_disable_switch(rq, prev);
 
 	/*
 	 * Make sure that signal_pending_state()->signal_pending() below
@@ -4702,7 +5362,6 @@ static void __sched notrace __schedule(bool preempt)
 				prev->iowait_cpu = cpu_of(rq);
 				atomic_inc(&rq->nr_iowait);
 				delayacct_blkio_start();
-				prev->iowait_started = 1;
 			}
 
 			/*
@@ -5035,6 +5694,20 @@ static inline int __rt_effective_prio(struct task_struct *pi_task, int prio)
 	return prio;
 }
 
+static inline void __setscheduler_dl_pi(struct task_struct *p, int policy,
+					int *queue_flags)
+{
+	/* A policy change can leave the holder boosted by a DL donor. */
+	if (dl_prio(p->prio) && !dl_policy(policy)) {
+		struct task_struct *pi_task = rt_mutex_get_top_task(p);
+
+		if (pi_task) {
+			p->dl.pi_se = pi_task->dl.pi_se;
+			*queue_flags |= ENQUEUE_REPLENISH;
+		}
+	}
+}
+
 static inline int rt_effective_prio(struct task_struct *p, int prio)
 {
 	struct task_struct *pi_task = rt_mutex_get_top_task(p);
@@ -5140,20 +5813,23 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 		if (!dl_prio(p->normal_prio) ||
 		    (pi_task && dl_prio(pi_task->prio) &&
 		     dl_entity_preempt(&pi_task->dl, &p->dl))) {
-			p->dl.dl_boosted = 1;
+			p->dl.pi_se = pi_task->dl.pi_se;
 			queue_flag |= ENQUEUE_REPLENISH;
-		} else
-			p->dl.dl_boosted = 0;
+		} else {
+			p->dl.pi_se = &p->dl;
+		}
 	} else if (rt_prio(prio)) {
 		if (dl_prio(oldprio))
-			p->dl.dl_boosted = 0;
+			p->dl.pi_se = &p->dl;
 		if (oldprio < prio)
 			queue_flag |= ENQUEUE_HEAD;
 	} else {
 		if (dl_prio(oldprio))
-			p->dl.dl_boosted = 0;
+			p->dl.pi_se = &p->dl;
 		if (rt_prio(oldprio))
 			p->rt.timeout = 0;
+		if (!task_has_idle_policy(p))
+			set_load_weight(p, true, prio);
 	}
 
 	p->sched_class = next_class;
@@ -5173,6 +5849,9 @@ out_unlock:
 	raw_spin_unlock(&rq->lock);
 }
 #else
+static inline void __setscheduler_dl_pi(struct task_struct *p, int policy,
+					int *queue_flags) { }
+
 static inline int rt_effective_prio(struct task_struct *p, int prio)
 {
 	return prio;
@@ -5213,9 +5892,16 @@ void set_user_nice(struct task_struct *p, long nice)
 		put_prev_task(rq, p);
 
 	p->static_prio = NICE_TO_PRIO(nice);
-	set_load_weight(p, true);
 	old_prio = p->prio;
 	p->prio = effective_prio(p);
+	if (!rt_prio(p->prio)) {
+		int inherited = rt_effective_prio(p, p->prio);
+
+		/* Only rt_mutex_setprio() may switch classes for PI. */
+		if (!rt_prio(inherited))
+			p->prio = inherited;
+	}
+	set_load_weight(p, true, p->prio);
 	delta = p->prio - old_prio;
 
 	if (queued) {
@@ -5523,7 +6209,6 @@ static void __setscheduler_params(struct task_struct *p,
 	 */
 	p->rt_priority = attr->sched_priority;
 	p->normal_prio = normal_prio(p);
-	set_load_weight(p, true);
 }
 
 /*
@@ -5809,8 +6494,10 @@ change:
 
 	if (!(attr->sched_flags & SCHED_FLAG_KEEP_PARAMS)) {
 		__setscheduler_params(p, attr);
+		set_load_weight(p, true, newprio);
 		p->sched_class = next_class;
 		p->prio = newprio;
+		__setscheduler_dl_pi(p, policy, &queue_flags);
 	}
 	__setscheduler_uclamp(p, attr);
 
@@ -6292,6 +6979,10 @@ static bool task_is_unity_game(struct task_struct *p)
 
 long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
 {
+	struct affinity_context ac = {
+		.user_mask = in_mask,
+		.flags = SCA_CHECK,
+	};
 	cpumask_var_t cpus_allowed, new_mask;
 	struct task_struct *p;
 	int retval = 0;
@@ -6368,22 +7059,25 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
 		rcu_read_unlock();
 	}
 #endif
-again:
-		retval = __set_cpus_allowed_ptr(p, new_mask, true);
-		if (!retval) {
-			cpuset_cpus_allowed(p, cpus_allowed);
-			if (!cpumask_subset(new_mask, cpus_allowed)) {
-				/*
-				 * We must have raced with a concurrent cpuset
-				 * update. Just reset the cpus_allowed to the
-				 * cpuset's cpus_allowed
-				 */
-				cpumask_copy(new_mask, cpus_allowed);
-				goto again;
-			}
-		}
-	if (!retval && !(p->flags & PF_KTHREAD))
-		cpumask_and(&p->cpus_requested, in_mask, cpu_possible_mask);
+	ac.new_mask = new_mask;
+	retval = __set_cpus_allowed_ptr(p, &ac);
+	if (retval)
+		goto out_free_new_mask;
+
+	cpuset_cpus_allowed(p, cpus_allowed);
+	if (!cpumask_subset(new_mask, cpus_allowed)) {
+		/*
+		 * A cpuset change invalidated the mask. Reconcile placement
+		 * with the latest saved request, not a stale caller's mask.
+		 * Successful recovery does not satisfy the original request.
+		 */
+		ac.new_mask = cpus_allowed;
+		ac.user_mask = NULL;
+		ac.flags |= SCA_CPUSET;
+		retval = __set_cpus_allowed_ptr(p, &ac);
+		if (!retval)
+			retval = -EINVAL;
+	}
 out_free_new_mask:
 	free_cpumask_var(new_mask);
 out_free_cpus_allowed:
@@ -6981,13 +7675,22 @@ void init_idle(struct task_struct *idle, int cpu)
 	unsigned long flags;
 
 	__sched_fork(0, idle);
+	set_kthread_struct(idle);
 
 	raw_spin_lock_irqsave(&idle->pi_lock, flags);
 	raw_spin_lock(&rq->lock);
 
 	idle->state = TASK_RUNNING;
 	idle->se.exec_start = sched_clock();
-	idle->flags |= PF_IDLE;
+	idle->flags |= PF_IDLE | PF_KTHREAD | PF_NO_SETAFFINITY;
+	kthread_set_per_cpu(idle, cpu);
+
+#ifdef CONFIG_HOTPLUG_CPU
+	/* Also cover bringup that rolls back before sched_cpu_activate(). */
+	rcuwait_init(&rq->hotplug_wait);
+	if (!cpu_active(cpu))
+		rq->balance_callback = &balance_push_callback;
+#endif
 
 	scs_task_reset(idle);
 	kasan_unpoison_task_stack(idle);
@@ -6999,7 +7702,9 @@ void init_idle(struct task_struct *idle, int cpu)
 	 *
 	 * And since this is boot we can forgo the serialization.
 	 */
-	set_cpus_allowed_common(idle, cpumask_of(cpu));
+	set_cpus_allowed_common(idle, &(struct affinity_context) {
+		.new_mask = cpumask_of(cpu),
+	});
 #endif
 	/*
 	 * We're having a chicken and egg problem, even though we are
@@ -7093,7 +7798,7 @@ int migrate_task_to(struct task_struct *p, int target_cpu)
 	if (curr_cpu == target_cpu)
 		return 0;
 
-	if (!cpumask_test_cpu(target_cpu, &p->cpus_allowed))
+	if (!cpumask_test_cpu(target_cpu, p->cpus_ptr))
 		return -EINVAL;
 
 	/* TODO: This is not properly updating schedstats */
@@ -7154,7 +7859,7 @@ void idle_task_exit(void)
 
 /*
  * Since this CPU is going 'away' for a while, fold any nr_active delta
- * we might have. Assumes we're called after migrate_tasks() so that the
+ * we might have. The stopper is now the only runnable task, so the
  * nr_active count is stable. We need to take the teardown thread which
  * is calling this into account, so we hand in adjust = 1 to the load
  * calculation.
@@ -7168,104 +7873,106 @@ static void calc_load_migrate(struct rq *rq)
 		atomic_long_add(delta, &calc_load_tasks);
 }
 
-static struct task_struct *__pick_migrate_task(struct rq *rq)
+static DEFINE_PER_CPU(struct cpu_stop_work, push_work);
+static DEFINE_PER_CPU(bool, push_pending);
+
+static bool balance_push_pinned(struct task_struct *p)
 {
-	const struct sched_class *class;
-	struct task_struct *next;
-
-	for_each_class(class) {
-		next = class->pick_next_task(rq);
-		if (next) {
-			next->sched_class->put_prev_task(rq, next);
-			return next;
-		}
-	}
-
-	/* The idle class should always have a runnable task */
-	BUG();
+	return is_idle_task(p) || is_migration_disabled(p) ||
+	       ((p->flags & PF_KTHREAD) && kthread_is_per_cpu(p));
 }
 
-/*
- * Migrate all tasks from the rq, sleeping tasks will be migrated by
- * try_to_wake_up()->select_task_rq().
- *
- * Called with rq->lock held even though we'er in stop_machine() and
- * there's no concurrency possible, we hold the required locks anyway
- * because of lock validation efforts.
- */
-static void migrate_tasks(struct rq *dead_rq, struct rq_flags *rf)
+static int __balance_push_cpu_stop(void *arg)
 {
-	struct rq *rq = dead_rq;
-	struct task_struct *next, *stop = rq->stop;
-	struct rq_flags orf = *rf;
-	int dest_cpu;
-	cpumask_t avail_cpus;
-	cpumask_copy(&avail_cpus, cpu_online_mask);
-	/*
-	 * Fudge the rq selection such that the below task selection loop
-	 * doesn't get stuck on the currently eligible stop task.
-	 *
-	 * We're currently inside stop_machine() and the rq is either stuck
-	 * in the stop_machine_cpu_stop() loop, or we're executing this code,
-	 * either way we should never end up calling schedule() until we're
-	 * done here.
-	 */
-	rq->stop = NULL;
+	struct task_struct *p = arg;
+	struct rq *rq = this_rq();
+	struct rq_flags rf;
+	int cpu;
 
-	/*
-	 * put_prev_task() and pick_next_task() sched
-	 * class method both need to have an up-to-date
-	 * value of rq->clock[_task]
-	 */
-	update_rq_clock(rq);
+	raw_spin_lock_irq(&p->pi_lock);
+	rq_lock(rq, &rf);
+	__this_cpu_write(push_pending, false);
 
-	for (;;) {
-		/*
-		 * There's this thread running, bail when that's the only
-		 * remaining thread.
-		 */
-		if (rq->nr_running == 1)
-			break;
+	/* Hotplug may have reversed or the task may have moved or pinned. */
+	if (cpu_dying(rq->cpu) &&
+	    rq->balance_callback == &balance_push_callback &&
+	    task_rq(p) == rq && task_on_rq_queued(p) &&
+	    !p->se.sched_delayed && !balance_push_pinned(p)) {
+		update_rq_clock(rq);
+		cpu = select_fallback_rq(rq->cpu, p);
+		if (cpu != rq->cpu)
+			rq = move_queued_task(rq, &rf, p, cpu);
+	}
+	rq_unlock(rq, &rf);
+	raw_spin_unlock_irq(&p->pi_lock);
+	put_task_struct(p);
+	return 0;
+}
 
-		next = __pick_migrate_task(rq);
+static void balance_push(struct rq *rq)
+{
+	struct task_struct *p = rq->curr;
 
-		/*
-		 * Rules for changing task_struct::cpus_allowed are holding
-		 * both pi_lock and rq->lock, such that holding either
-		 * stabilizes the mask.
-		 *
-		 * Drop rq->lock is not quite as disastrous as it usually is
-		 * because !cpu_active at this point, which means load-balance
-		 * will not interfere. Also, stop-machine.
-		 */
-		rq_unlock(rq, rf);
-		raw_spin_lock(&next->pi_lock);
-		rq_relock(rq, rf);
-		/*
-		 * Since we're inside stop-machine, _nothing_ should have
-		 * changed the task, WARN if weird stuff happened, because in
-		 * that case the above rq->lock drop is a fail too.
-		 */
-		if (WARN_ON(task_rq(next) != rq || !task_on_rq_queued(next))) {
-			raw_spin_unlock(&next->pi_lock);
-			continue;
+	lockdep_assert_held(&rq->lock);
+	if (rq != this_rq() || !cpu_dying(rq->cpu))
+		return;
+
+	if (balance_push_pinned(p)) {
+		/* The waiter is bound here and cannot run concurrently. */
+		if (!rq->nr_running && !rq->nr_pinned &&
+		    rcuwait_active(&rq->hotplug_wait)) {
+			raw_spin_unlock(&rq->lock);
+			rcuwait_wake_up(&rq->hotplug_wait);
+			raw_spin_lock(&rq->lock);
 		}
-
-		/* Find suitable destination for @next, with force if needed. */
-		dest_cpu = select_fallback_rq(dead_rq->cpu, next);
-		rq = __migrate_task(rq, rf, next, dest_cpu);
-		if (rq != dead_rq) {
-			rq_unlock(rq, rf);
-			rq = dead_rq;
-			*rf = orf;
-			rq_relock(rq, rf);
-		}
-		raw_spin_unlock(&next->pi_lock);
+		return;
 	}
 
-	rq->stop = stop;
+	/* A second callback must not overwrite work still on the stopper list. */
+	if (__this_cpu_read(push_pending))
+		return;
+	__this_cpu_write(push_pending, true);
+	get_task_struct(p);
 
+	/* Waking the stopper takes rq->lock. IRQs stay disabled throughout. */
+	preempt_disable();
+	raw_spin_unlock(&rq->lock);
+	if (!stop_one_cpu_nowait(rq->cpu, __balance_push_cpu_stop, p,
+				 this_cpu_ptr(&push_work))) {
+		__this_cpu_write(push_pending, false);
+		put_task_struct(p);
+	}
+	raw_spin_lock(&rq->lock);
+	preempt_enable();
 }
+
+static void balance_push_set(int cpu, bool on)
+{
+	struct rq *rq = cpu_rq(cpu);
+	struct rq_flags rf;
+
+	rq_lock_irqsave(rq, &rf);
+	if (on) {
+		WARN_ON_ONCE(rq->balance_callback);
+		rq->balance_callback = &balance_push_callback;
+	} else if (rq->balance_callback == &balance_push_callback) {
+		rq->balance_callback = NULL;
+	}
+	rq_unlock_irqrestore(rq, &rf);
+}
+
+/* Run on the outgoing CPU after the other smpboot threads have parked. */
+int sched_cpu_wait_empty(unsigned int cpu)
+{
+	struct rq *rq = cpu_rq(cpu);
+
+	rcuwait_wait_event(&rq->hotplug_wait,
+			   rq->nr_running == 1 && !rq->nr_pinned,
+			   TASK_UNINTERRUPTIBLE);
+	return 0;
+}
+#else
+static inline void balance_push_set(int cpu, bool on) { }
 
 #endif /* CONFIG_HOTPLUG_CPU */
 
@@ -7355,6 +8062,7 @@ int sched_cpu_activate(unsigned int cpu)
 	struct rq *rq = cpu_rq(cpu);
 	struct rq_flags rf;
 
+	balance_push_set(cpu, false);
 #ifdef CONFIG_SCHED_SMT
 	/*
 	 * When going up, increment the number of cores with SMT present.
@@ -7390,9 +8098,16 @@ int sched_cpu_activate(unsigned int cpu)
 
 int sched_cpu_deactivate(unsigned int cpu)
 {
+	struct rq *rq = cpu_rq(cpu);
+	struct rq_flags rf;
 	int ret;
 
+	rcu_read_lock();
+	nohz_balance_exit_idle(rq);
+	rcu_read_unlock();
+
 	set_cpu_active(cpu, false);
+	balance_push_set(cpu, true);
 	/*
 	 * We've cleared cpu_active_mask, wait for all preempt-disabled and RCU
 	 * users of this state to go away such that all new such users will
@@ -7405,6 +8120,14 @@ int sched_cpu_deactivate(unsigned int cpu)
 	synchronize_sched();
 #endif
 	synchronize_rcu();
+
+	/* Unthrottle offline groups before waiting for runnable tasks to drain. */
+	rq_lock_irqsave(rq, &rf);
+	if (rq->rd) {
+		BUG_ON(!cpumask_test_cpu(cpu, rq->rd->span));
+		set_rq_offline(rq);
+	}
+	rq_unlock_irqrestore(rq, &rf);
 
 #ifdef CONFIG_SCHED_SMT
 	/*
@@ -7419,7 +8142,16 @@ int sched_cpu_deactivate(unsigned int cpu)
 
 	ret = cpuset_cpu_inactive(cpu);
 	if (ret) {
+#ifdef CONFIG_SCHED_SMT
+		if (cpumask_weight(cpu_smt_mask(cpu)) == 2)
+			static_branch_inc_cpuslocked(&sched_smt_present);
+#endif
+		balance_push_set(cpu, false);
 		set_cpu_active(cpu, true);
+		rq_lock_irqsave(rq, &rf);
+		if (rq->rd)
+			set_rq_online(rq);
+		rq_unlock_irqrestore(rq, &rf);
 		return ret;
 	}
 	sched_domains_numa_masks_clear(cpu);
@@ -7447,23 +8179,17 @@ int sched_cpu_dying(unsigned int cpu)
 	struct rq *rq = cpu_rq(cpu);
 	struct rq_flags rf;
 
-	/* Handle pending wakeups and then migrate everything off */
 	sched_tick_stop(cpu);
 
+	/* Only the stopper should remain after sched_cpu_wait_empty(). */
 	rq_lock_irqsave(rq, &rf);
-
-	if (rq->rd) {
-		BUG_ON(!cpumask_test_cpu(cpu, rq->rd->span));
-		set_rq_offline(rq);
-	}
-	migrate_tasks(rq, &rf);
-	BUG_ON(rq->nr_running != 1);
+	WARN(rq->nr_running != 1 || rq->nr_pinned,
+	     "CPU%u not vacated: %u runnable, %u pinned\n",
+	     cpu, rq->nr_running, rq->nr_pinned);
 	rq_unlock_irqrestore(rq, &rf);
-
 
 	calc_load_migrate(rq);
 	update_max_interval();
-	nohz_balance_exit_idle(rq);
 	hrtick_clear(rq);
 	return 0;
 }
@@ -7644,7 +8370,7 @@ void __init sched_init(void)
 		atomic_set(&rq->nr_iowait, 0);
 	}
 
-	set_load_weight(&init_task, false);
+	set_load_weight(&init_task, false, init_task.static_prio);
 	init_task.se.slice = sysctl_sched_base_slice;
 
 	/*
@@ -7680,6 +8406,19 @@ void __init sched_init(void)
 }
 
 #ifdef CONFIG_DEBUG_ATOMIC_SLEEP
+/* SRCU inline readers can be included before task_struct is defined. */
+void non_block_start(void)
+{
+	current->non_block_count++;
+}
+EXPORT_SYMBOL(non_block_start);
+
+void non_block_end(void)
+{
+	WARN_ON(current->non_block_count-- == 0);
+}
+EXPORT_SYMBOL(non_block_end);
+
 static inline int preempt_count_equals(int preempt_offset)
 {
 	int nested = preempt_count() + rcu_preempt_depth();
@@ -7780,6 +8519,15 @@ void __cant_sleep(const char *file, int line, int preempt_offset)
 	add_taint(TAINT_WARN, LOCKDEP_STILL_OK);
 }
 EXPORT_SYMBOL_GPL(__cant_sleep);
+
+#ifdef CONFIG_SMP
+void __cant_migrate(const char *file, int line)
+{
+	if (!is_migration_disabled(current))
+		__cant_sleep(file, line, 0);
+}
+EXPORT_SYMBOL_GPL(__cant_migrate);
+#endif
 #endif
 
 #ifdef CONFIG_MAGIC_SYSRQ

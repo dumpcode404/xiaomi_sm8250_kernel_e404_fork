@@ -747,6 +747,48 @@ static inline void mod_lruvec_state(struct lruvec *lruvec,
 }
 
 /*
+ * Lock the first non-dying ancestor's lruvec. Used by the MGLRU aging
+ * walker when flushing batched generation deltas: the walk may race with
+ * memcg offlining/reparenting, and folding deltas into a dying memcg's
+ * lruvec would resurrect its nr_pages after reparenting emptied them.
+ * The caller keeps the original memcg alive (RCU + page-table walk
+ * pinning); a non-dying memcg resolves to its own lruvec. On return the
+ * per-node pgdat->lru_lock is held (4.19 lruvecs share the pgdat lock).
+ */
+static inline struct lruvec *lruvec_live_lock_irq(struct lruvec *lruvec)
+{
+#ifdef CONFIG_MEMCG
+	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+
+	rcu_read_lock();
+
+	/*
+	 * The memcg can be NULL when the memory controller is disabled.
+	 * Otherwise, the caller keeps the memcg owning @lruvec alive.
+	 */
+	while (unlikely(memcg && css_is_dying(&memcg->css))) {
+		memcg = parent_mem_cgroup(memcg);
+		lruvec = mem_cgroup_lruvec(pgdat, memcg);
+	}
+
+	spin_lock_irq(&pgdat->lru_lock);
+#else
+	spin_lock_irq(&lruvec_pgdat(lruvec)->lru_lock);
+#endif
+
+	return lruvec;
+}
+
+static inline void lruvec_unlock_irq(struct lruvec *lruvec)
+{
+	spin_unlock_irq(&lruvec_pgdat(lruvec)->lru_lock);
+#ifdef CONFIG_MEMCG
+	rcu_read_unlock();
+#endif
+}
+
+/*
  * Like __mod_lruvec_state(), but skip the node (global) counter. Used for
  * workingset refault accounting of pages evicted by memcg reclaim, which
  * must not inflate global thrashing counters (see mm/workingset.c).

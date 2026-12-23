@@ -29,13 +29,13 @@
 #include <trace/events/block.h>
 
 #include <linux/blk-mq.h>
+#include <linux/pm_runtime.h>
 #include "blk.h"
 #include "blk-mq.h"
 #include "blk-mq-debugfs.h"
 #include "blk-mq-tag.h"
 #include "blk-stat.h"
 #include "blk-mq-sched.h"
-#include "blk-pm.h"
 #include "blk-rq-qos.h"
 
 static bool blk_mq_poll(struct request_queue *q, blk_qc_t cookie);
@@ -139,12 +139,14 @@ void blk_freeze_queue_start(struct request_queue *q)
 {
 	int freeze_depth;
 
+	mutex_lock(&q->mq_freeze_lock);
 	freeze_depth = atomic_inc_return(&q->mq_freeze_depth);
-	if (freeze_depth == 1) {
+	if (freeze_depth == 1)
 		percpu_ref_kill(&q->q_usage_counter);
-		if (q->mq_ops)
-			blk_mq_run_hw_queues(q, false);
-	}
+	mutex_unlock(&q->mq_freeze_lock);
+
+	if (freeze_depth == 1 && q->mq_ops)
+		blk_mq_run_hw_queues(q, false);
 }
 EXPORT_SYMBOL_GPL(blk_freeze_queue_start);
 
@@ -196,12 +198,14 @@ void blk_mq_unfreeze_queue(struct request_queue *q)
 {
 	int freeze_depth;
 
+	mutex_lock(&q->mq_freeze_lock);
 	freeze_depth = atomic_dec_return(&q->mq_freeze_depth);
 	WARN_ON_ONCE(freeze_depth < 0);
 	if (!freeze_depth) {
 		percpu_ref_resurrect(&q->q_usage_counter);
 		wake_up_all(&q->mq_freeze_wq);
 	}
+	mutex_unlock(&q->mq_freeze_lock);
 }
 EXPORT_SYMBOL_GPL(blk_mq_unfreeze_queue);
 
@@ -253,6 +257,8 @@ EXPORT_SYMBOL_GPL(blk_mq_quiesce_queue);
 void blk_mq_unquiesce_queue(struct request_queue *q)
 {
 	blk_queue_flag_clear(QUEUE_FLAG_QUIESCED, q);
+	/* Order the flag clear before checking for newly queued work. */
+	smp_mb();
 
 	/* dispatch requests which are inserted during quiescing */
 	blk_mq_run_hw_queues(q, true);
@@ -348,6 +354,7 @@ static struct request *blk_mq_get_request(struct request_queue *q,
 
 	blk_queue_enter_live(q);
 	data->q = q;
+	data->bio = bio;
 	if (likely(!data->ctx)) {
 		data->ctx = blk_mq_get_ctx(q);
 		put_ctx_on_error = true;
@@ -476,6 +483,10 @@ static void __blk_mq_free_request(struct request *rq)
 	struct blk_mq_hw_ctx *hctx = blk_mq_map_queue(q, ctx->cpu);
 	const int sched_tag = rq->internal_tag;
 
+#ifdef CONFIG_PM
+	if (q->dev && !(rq->rq_flags & RQF_PM))
+		pm_runtime_mark_last_busy(q->dev);
+#endif
 	if (rq->tag != -1)
 		blk_mq_put_tag(hctx, hctx->tags, ctx, rq->tag);
 	if (sched_tag != -1)
@@ -507,7 +518,10 @@ void blk_mq_free_request(struct request *rq)
 	if (unlikely(laptop_mode && !blk_rq_is_passthrough(rq)))
 		laptop_io_completion(q->backing_dev_info);
 
-	blk_pm_mark_last_busy(rq);
+#ifdef CONFIG_PM
+	if (q->dev && !(rq->rq_flags & RQF_PM))
+		pm_runtime_mark_last_busy(q->dev);
+#endif
 
 	rq_qos_done(q, rq);
 
@@ -857,7 +871,7 @@ static void blk_mq_check_expired(struct blk_mq_hw_ctx *hctx,
 	if (blk_mq_req_expired(rq, next))
 		blk_mq_rq_timed_out(rq, reserved);
 
-	if (is_flush_rq(rq, hctx))
+	if (is_flush_rq(rq))
 		rq->end_io(rq, 0);
 	else if (refcount_dec_and_test(&rq->ref))
 		__blk_mq_free_request(rq);
@@ -1040,6 +1054,7 @@ static int blk_mq_dispatch_wake(wait_queue_entry_t *wait, unsigned mode,
 static bool blk_mq_mark_tag_wait(struct blk_mq_hw_ctx *hctx,
 				 struct request *rq)
 {
+	struct sbitmap_queue *sbq;
 	struct wait_queue_head *wq;
 	wait_queue_entry_t *wait;
 	bool ret;
@@ -1063,7 +1078,11 @@ static bool blk_mq_mark_tag_wait(struct blk_mq_hw_ctx *hctx,
 	if (!list_empty_careful(&wait->entry))
 		return false;
 
-	wq = &bt_wait_ptr(&hctx->tags->bitmap_tags, hctx)->wait;
+	if (blk_mq_tag_is_reserved(hctx->sched_tags, rq->internal_tag))
+		sbq = &hctx->tags->breserved_tags;
+	else
+		sbq = &hctx->tags->bitmap_tags;
+	wq = &bt_wait_ptr(sbq, hctx)->wait;
 
 	spin_lock_irq(&wq->lock);
 	spin_lock(&hctx->dispatch_wait_lock);
@@ -1253,7 +1272,8 @@ bool blk_mq_dispatch_rq_list(struct request_queue *q, struct list_head *list,
 		bool needs_restart;
 
 		spin_lock(&hctx->lock);
-		list_splice_init(list, &hctx->dispatch);
+		/* Do not overtake a recovery command inserted at the head. */
+		list_splice_tail_init(list, &hctx->dispatch);
 		spin_unlock(&hctx->lock);
 
 		/*
@@ -1435,53 +1455,40 @@ void blk_mq_delay_run_hw_queue(struct blk_mq_hw_ctx *hctx, unsigned long msecs)
 }
 EXPORT_SYMBOL(blk_mq_delay_run_hw_queue);
 
-static inline bool blk_mq_hw_queue_need_run(struct blk_mq_hw_ctx *hctx)
-{
-	bool need_run;
-
-	/*
-	 * When queue is quiesced, we may be switching io scheduler, or
-	 * updating nr_hw_queues, or other things, and we can't run queue
-	 * any more, even blk_mq_hctx_has_pending() can't be called safely.
-	 *
-	 * And queue will be rerun in blk_mq_unquiesce_queue() if it is
-	 * quiesced.
-	 */
-	need_run = !blk_queue_quiesced(hctx->queue) &&
-		blk_mq_hctx_has_pending(hctx);
-	return need_run;
-}
 
 bool blk_mq_run_hw_queue(struct blk_mq_hw_ctx *hctx, bool async)
 {
 	int srcu_idx;
 	bool need_run;
 
+	/*
+	 * When queue is quiesced, we may be switching io scheduler, or
+	 * updating nr_hw_queues, or other things, and we can't run queue
+	 * any more, even __blk_mq_hctx_has_pending() can't be called safely.
+	 *
+	 * And queue will be rerun in blk_mq_unquiesce_queue() if it is
+	 * quiesced.
+	 */
 	hctx_lock(hctx, &srcu_idx);
-	need_run = blk_mq_hw_queue_need_run(hctx);
+	if (unlikely(blk_queue_quiesced(hctx->queue))) {
+		/*
+		 * Pair with blk_mq_unquiesce_queue(): either it sees our
+		 * insertion or we see the queue running on the recheck.
+		 */
+		smp_mb();
+		need_run = !blk_queue_quiesced(hctx->queue) &&
+			blk_mq_hctx_has_pending(hctx);
+	} else {
+		need_run = blk_mq_hctx_has_pending(hctx);
+	}
 	hctx_unlock(hctx, srcu_idx);
 
-	if (!need_run) {
-		unsigned long flags;
-
-		/*
-		 * Synchronize with blk_mq_unquiesce_queue(), because we check
-		 * quiesced locklessly above, use queue_lock to see up-to-date
-		 * status to not miss rerunning hw queue.
-		 * Upstream 542c1c1b4cca.
-		 */
-		spin_lock_irqsave(hctx->queue->queue_lock, flags);
-		hctx_lock(hctx, &srcu_idx);
-		need_run = blk_mq_hw_queue_need_run(hctx);
-		hctx_unlock(hctx, srcu_idx);
-		spin_unlock_irqrestore(hctx->queue->queue_lock, flags);
-
-		if (!need_run)
-			return false;
+	if (need_run) {
+		__blk_mq_delay_run_hw_queue(hctx, async, 0);
+		return true;
 	}
 
-	__blk_mq_delay_run_hw_queue(hctx, async, 0);
-	return true;
+	return false;
 }
 EXPORT_SYMBOL(blk_mq_run_hw_queue);
 

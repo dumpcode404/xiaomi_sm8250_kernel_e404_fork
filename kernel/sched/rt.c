@@ -272,7 +272,7 @@ static void pull_rt_task(struct rq *this_rq);
 static inline bool need_pull_rt_task(struct rq *rq, struct task_struct *prev)
 {
 	/* Try to pull RT tasks here if we lower this rq's prio */
-	return rq->rt.highest_prio.curr > prev->prio;
+	return rq->online && rq->rt.highest_prio.curr > prev->prio;
 }
 
 static inline int rt_overloaded(struct rq *rq)
@@ -1513,7 +1513,7 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 	 * Respect the sync flag as long as the task can run on this CPU.
 	 */
 	if (should_honor_rt_sync(this_cpu_rq, p, sync) &&
-	    cpumask_test_cpu(this_cpu, &p->cpus_allowed)) {
+	    cpumask_test_cpu(this_cpu, p->cpus_ptr)) {
 		cpu = this_cpu;
 		goto out_unlock;
 	}
@@ -1743,13 +1743,27 @@ static struct task_struct *pick_highest_pushable_task(struct rq *rq, int cpu)
 {
 	struct plist_head *head = &rq->rt.pushable_tasks;
 	struct task_struct *p;
+	bool checked = false;
 
 	if (!has_pushable_tasks(rq))
 		return NULL;
 
 	plist_for_each_entry(p, head, pushable_tasks) {
-		if (pick_rt_task(rq, p, cpu))
-			return p;
+		if (pick_rt_task(rq, p, cpu)) {
+			int dest;
+
+			if (!is_migration_disabled(p))
+				return p;
+
+			/* All pinned candidates share the same blocker. */
+			if (!checked && can_push_current(rq) &&
+			    rq->curr->sched_class == &rt_sched_class) {
+				checked = true;
+				dest = find_lowest_rq(rq->curr);
+				if (dest >= 0 && dest != rq->cpu)
+					return p;
+			}
+		}
 	}
 
 	return NULL;
@@ -1823,8 +1837,8 @@ static int find_lowest_rq(struct task_struct *task)
 				return this_cpu;
 			}
 
-			best_cpu = cpumask_first_and(lowest_mask,
-						     sched_domain_span(sd));
+			best_cpu = cpumask_any_and_distribute(lowest_mask,
+							      sched_domain_span(sd));
 			if (best_cpu < nr_cpu_ids) {
 				rcu_read_unlock();
 				return best_cpu;
@@ -1841,23 +1855,29 @@ static int find_lowest_rq(struct task_struct *task)
 	if (this_cpu != -1)
 		return this_cpu;
 
-	cpu = cpumask_any(lowest_mask);
+	cpu = cpumask_any_distribute(lowest_mask);
 	if (cpu < nr_cpu_ids)
 		return cpu;
 
 	return -1;
 }
 
-static struct task_struct *pick_next_pushable_task(struct rq *rq)
+static struct task_struct *pick_next_pushable_task(struct rq *rq, bool pull)
 {
 	struct task_struct *p;
 
 	if (!has_pushable_tasks(rq))
 		return NULL;
 
-	p = plist_first_entry(&rq->rt.pushable_tasks,
-			      struct task_struct, pushable_tasks);
+	plist_for_each_entry(p, &rq->rt.pushable_tasks, pushable_tasks) {
+		if (!is_migration_disabled(p) ||
+		    (pull && rq->curr->sched_class == &rt_sched_class &&
+		     can_push_current(rq)))
+			goto found;
+	}
+	return NULL;
 
+found:
 	BUG_ON(rq->cpu != task_cpu(p));
 	BUG_ON(task_current(rq, p));
 	BUG_ON(p->nr_cpus_allowed <= 1);
@@ -1898,15 +1918,19 @@ static struct rq *find_lock_lowest_rq(struct task_struct *task, struct rq *rq)
 			/*
 			 * We had to unlock the run queue. In
 			 * the mean time, task could have
-			 * migrated already or had its affinity changed,
-			 * therefore check if the task is still at the
-			 * head of the pushable tasks list. If not, then
-			 * it is anyway not suitable for being pushed out.
-			 * (4.19 adaptation: no is_migration_disabled(),
-			 * no task_current_donor(); keep affinity check.)
+			 * migrated already or had its affinity changed.
+			 * It could also have run, disabled migration and
+			 * been preempted again while we dropped the lock.
+			 * Also require the task to still head the pushable
+			 * list, as in the local push race fix.
 			 */
-			if (unlikely(!cpumask_test_cpu(lowest_rq->cpu, &task->cpus_allowed) ||
-				     task != pick_next_pushable_task(rq))) {
+			if (unlikely(task_rq(task) != rq ||
+				     !cpumask_test_cpu(lowest_rq->cpu, &task->cpus_allowed) ||
+				     task_running(rq, task) ||
+				     task->sched_class != &rt_sched_class ||
+				     is_migration_disabled(task) ||
+				     !task_on_rq_queued(task) ||
+				     task != pick_next_pushable_task(rq, false))) {
 
 				double_unlock_balance(rq, lowest_rq);
 				lowest_rq = NULL;
@@ -1931,7 +1955,7 @@ static struct rq *find_lock_lowest_rq(struct task_struct *task, struct rq *rq)
  * running task can migrate over to a CPU that is running a task
  * of lesser priority.
  */
-static int push_rt_task(struct rq *rq)
+static int push_rt_task(struct rq *rq, bool pull)
 {
 	struct task_struct *next_task;
 	struct rq *lowest_rq;
@@ -1940,14 +1964,11 @@ static int push_rt_task(struct rq *rq)
 	if (!rq->rt.overloaded)
 		return 0;
 
-	next_task = pick_next_pushable_task(rq);
+	next_task = pick_next_pushable_task(rq, pull);
 	if (!next_task)
 		return 0;
 
 retry:
-	if (WARN_ON(next_task == rq->curr))
-		return 0;
-
 	/*
 	 * It's possible that the next_task slipped in of
 	 * higher priority than current. If that's the case
@@ -1957,6 +1978,36 @@ retry:
 		resched_curr(rq);
 		return 0;
 	}
+
+	if (is_migration_disabled(next_task)) {
+		struct task_struct *push_task;
+		int cpu;
+
+		cpu = find_lowest_rq(rq->curr);
+		if (cpu == -1 || cpu == rq->cpu) {
+			/* No destination for the blocker. Try a movable task. */
+			pull = false;
+			next_task = pick_next_pushable_task(rq, pull);
+			if (!next_task)
+				return 0;
+			goto retry;
+		}
+
+		/* Move the blocker instead of the pinned candidate. */
+		push_task = get_push_task(rq);
+		if (push_task) {
+			preempt_disable();
+			raw_spin_unlock(&rq->lock);
+			queue_push_task(rq, push_task);
+			preempt_enable();
+			raw_spin_lock(&rq->lock);
+		}
+
+		return 0;
+	}
+
+	if (WARN_ON(next_task == rq->curr))
+		return 0;
 
 	/* We might release rq lock */
 	get_task_struct(next_task);
@@ -1973,7 +2024,7 @@ retry:
 		 * run-queue and is also still the next task eligible for
 		 * pushing.
 		 */
-		task = pick_next_pushable_task(rq);
+		task = pick_next_pushable_task(rq, pull);
 		if (task == next_task) {
 			/*
 			 * The task hasn't migrated, and is still the next
@@ -2014,7 +2065,7 @@ out:
 static void push_rt_tasks(struct rq *rq)
 {
 	/* push_rt_task will return true if it moved an RT */
-	while (push_rt_task(rq))
+	while (push_rt_task(rq, false))
 		;
 }
 
@@ -2175,7 +2226,8 @@ void rto_push_irq_work_func(struct irq_work *work)
 	 */
 	if (has_pushable_tasks(rq)) {
 		raw_spin_lock(&rq->lock);
-		push_rt_tasks(rq);
+		while (push_rt_task(rq, true))
+			;
 		raw_spin_unlock(&rq->lock);
 	}
 
@@ -2226,6 +2278,8 @@ static void pull_rt_task(struct rq *this_rq)
 #endif
 
 	for_each_cpu(cpu, this_rq->rd->rto_mask) {
+		struct task_struct *push_task = NULL;
+
 		if (this_cpu == cpu)
 			continue;
 
@@ -2274,11 +2328,14 @@ static void pull_rt_task(struct rq *this_rq)
 			if (p->prio < src_rq->curr->prio)
 				goto skip;
 
-			resched = true;
-
-			deactivate_task(src_rq, p, 0);
-			set_task_cpu(p, this_cpu);
-			activate_task(this_rq, p, 0);
+			if (is_migration_disabled(p)) {
+				push_task = get_push_task(src_rq);
+			} else {
+				deactivate_task(src_rq, p, 0);
+				set_task_cpu(p, this_cpu);
+				activate_task(this_rq, p, 0);
+				resched = true;
+			}
 			/*
 			 * We continue with the search, just in
 			 * case there's an even higher prio task
@@ -2288,6 +2345,14 @@ static void pull_rt_task(struct rq *this_rq)
 		}
 skip:
 		double_unlock_balance(this_rq, src_rq);
+
+		if (push_task) {
+			preempt_disable();
+			raw_spin_unlock(&this_rq->lock);
+			queue_push_task(src_rq, push_task);
+			preempt_enable();
+			raw_spin_lock(&this_rq->lock);
+		}
 	}
 
 	if (resched)
@@ -2536,6 +2601,7 @@ const struct sched_class rt_sched_class = {
 	.rq_offline             = rq_offline_rt,
 	.task_woken		= task_woken_rt,
 	.switched_from		= switched_from_rt,
+	.find_lock_rq		= find_lock_lowest_rq,
 #endif
 
 	.task_tick		= task_tick_rt,

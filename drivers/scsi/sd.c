@@ -44,7 +44,6 @@
 #include <linux/interrupt.h>
 #include <linux/init.h>
 #include <linux/blkdev.h>
-#include <linux/blk-pm.h>
 #include <linux/blkpg.h>
 #include <linux/delay.h>
 #include <linux/mutex.h>
@@ -3259,9 +3258,15 @@ static void sd_probe_async(void *data, async_cookie_t cookie)
 		gd->events |= DISK_EVENT_MEDIA_CHANGE;
 	}
 
-	blk_pm_runtime_init(sdp->request_queue, dev);
-	if (sdp->autosuspend_delay >= 0)
-		pm_runtime_set_autosuspend_delay(dev, sdp->autosuspend_delay);
+	if (sdp->request_queue->mq_ops && sdp->use_rpm_auto) {
+		blk_pm_runtime_init_autosuspend(sdp->request_queue, dev,
+						sdp->autosuspend_delay);
+	} else {
+		blk_pm_runtime_init(sdp->request_queue, dev);
+		if (sdp->autosuspend_delay >= 0)
+			pm_runtime_set_autosuspend_delay(dev,
+							sdp->autosuspend_delay);
+	}
 
 	device_add_disk(dev, gd, NULL);
 	if (sdkp->capacity)

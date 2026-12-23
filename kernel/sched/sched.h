@@ -51,6 +51,7 @@
 #include <linux/init_task.h>
 #include <linux/kprobes.h>
 #include <linux/kthread.h>
+#include <linux/rcuwait.h>
 #include <linux/membarrier.h>
 #include <linux/migrate.h>
 #include <linux/mmu_context.h>
@@ -1046,6 +1047,12 @@ struct rq {
 	unsigned long		cpu_capacity;
 
 	struct callback_head	*balance_callback;
+	unsigned int		nr_pinned;
+	unsigned int		push_busy;
+	struct cpu_stop_work	push_work;
+#ifdef CONFIG_HOTPLUG_CPU
+	struct rcuwait		hotplug_wait;
+#endif
 
 	unsigned char		nohz_idle_balance;
 	unsigned char		idle_balance;
@@ -1121,6 +1128,10 @@ struct rq {
 #ifdef CONFIG_CPU_IDLE
 	/* Must be inspected within a rcu lock section */
 	struct cpuidle_state	*idle_state;
+#endif
+#ifdef CONFIG_CPUSETS
+	/* Only used while holding this rq lock. */
+	cpumask_t		cpuset_mask;
 #endif
 };
 
@@ -1336,6 +1347,31 @@ struct rq_flags {
 #endif
 };
 
+#define MDF_PUSH		0x01
+#define SCA_CHECK		0x01
+#define SCA_MIGRATE_DISABLE	0x02
+#define SCA_MIGRATE_ENABLE	0x04
+#define SCA_CPUSET		0x08
+
+struct affinity_context {
+	const struct cpumask	*new_mask;
+	const struct cpumask	*user_mask;
+	unsigned int		flags;
+};
+
+static inline bool is_migration_disabled(struct task_struct *p)
+{
+#ifdef CONFIG_SMP
+	return p->migration_disabled;
+#else
+	return false;
+#endif
+}
+
+#ifdef CONFIG_HOTPLUG_CPU
+extern struct callback_head balance_push_callback;
+#endif
+
 static inline void rq_pin_lock(struct rq *rq, struct rq_flags *rf)
 {
 	rf->cookie = lockdep_pin_lock(&rq->lock);
@@ -1345,7 +1381,12 @@ static inline void rq_pin_lock(struct rq *rq, struct rq_flags *rf)
 	rf->clock_update_flags = 0;
 #endif
 #ifdef CONFIG_SMP
+#ifdef CONFIG_HOTPLUG_CPU
+	SCHED_WARN_ON(rq->balance_callback &&
+		      rq->balance_callback != &balance_push_callback);
+#else
 	SCHED_WARN_ON(rq->balance_callback);
+#endif
 #endif
 }
 
@@ -1514,6 +1555,10 @@ queue_balance_callback(struct rq *rq,
 {
 	lockdep_assert_held(&rq->lock);
 
+#ifdef CONFIG_HOTPLUG_CPU
+	if (unlikely(rq->balance_callback == &balance_push_callback))
+		return;
+#endif
 	if (unlikely(head->next))
 		return;
 
@@ -1833,9 +1878,9 @@ static inline int task_on_rq_migrating(struct task_struct *p)
 
 #define WF_SYNC     0x10 /* Waker goes to sleep after wakeup */
 #define WF_MIGRATED 0x20 /* Internal use, task got migrated */
-#define WF_ON_CPU   0x40 /* Wakee is on_cpu */
 #define WF_RQ_SELECTED		0x80 /* ->select_task_rq() was called */
 #define WF_CURRENT_CPU 0x100 /* Wakeup on current CPU (local) */
+#define WF_TTWU_RQ		0x200 /* Wakeup completed through ttwu_runnable() */
 
 #ifdef CONFIG_SMP
 static_assert(WF_EXEC == SD_BALANCE_EXEC);
@@ -1944,7 +1989,8 @@ struct sched_class {
 	void (*task_woken)(struct rq *this_rq, struct task_struct *task);
 
 	void (*set_cpus_allowed)(struct task_struct *p,
-				 const struct cpumask *newmask);
+				 struct affinity_context *ctx);
+	struct rq *(*find_lock_rq)(struct task_struct *p, struct rq *rq);
 
 	void (*rq_online)(struct rq *rq);
 	void (*rq_offline)(struct rq *rq);
@@ -2035,7 +2081,31 @@ extern void update_group_capacity(struct sched_domain *sd, int cpu);
 
 extern void trigger_load_balance(struct rq *rq);
 
-extern void set_cpus_allowed_common(struct task_struct *p, const struct cpumask *new_mask);
+void set_cpus_allowed_common(struct task_struct *p,
+			     struct affinity_context *ctx);
+
+static inline bool can_push_current(struct rq *rq)
+{
+	struct task_struct *p = rq->curr;
+
+	return !rq->push_busy && p->nr_cpus_allowed > 1 &&
+	       !is_migration_disabled(p) && p->sched_class->find_lock_rq;
+}
+
+static inline struct task_struct *get_push_task(struct rq *rq)
+{
+	struct task_struct *p = rq->curr;
+
+	lockdep_assert_held(&rq->lock);
+	if (!can_push_current(rq))
+		return NULL;
+
+	rq->push_busy = true;
+	get_task_struct(p);
+	return p;
+}
+
+void queue_push_task(struct rq *rq, struct task_struct *p);
 
 bool __cpu_overutilized(int cpu, int delta);
 bool cpu_overutilized(int cpu);
