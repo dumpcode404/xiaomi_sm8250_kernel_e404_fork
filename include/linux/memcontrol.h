@@ -755,29 +755,72 @@ static inline void mod_lruvec_state(struct lruvec *lruvec,
  * pinning); a non-dying memcg resolves to its own lruvec. On return the
  * per-node pgdat->lru_lock is held (4.19 lruvecs share the pgdat lock).
  */
-static inline struct lruvec *lruvec_live_lock_irq(struct lruvec *lruvec)
+/*
+ * Reparenting moves a dying memcg's LRU state to its parent at any
+ * time, so anything added to that LRU afterwards would be lost.
+ * This helper walks up to the nearest live ancestor while the caller
+ * must hold the RCU read lock: reparenting of a memcg that starts
+ * dying waits for a grace period, so it cannot race with the caller
+ * until the lock is released.
+ */
+static inline struct lruvec *__lruvec_get_live(struct lruvec *lruvec)
 {
 #ifdef CONFIG_MEMCG
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
-	rcu_read_lock();
-
 	/*
 	 * The memcg can be NULL when the memory controller is disabled.
 	 * Otherwise, the caller keeps the memcg owning @lruvec alive.
 	 */
-	while (unlikely(memcg && css_is_dying(&memcg->css))) {
+	while (unlikely(memcg_is_dying(memcg))) {
 		memcg = parent_mem_cgroup(memcg);
 		lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	}
+#endif
+	return lruvec;
+}
 
-	spin_lock_irq(&pgdat->lru_lock);
+static inline struct lruvec *lruvec_live_lock_irq(struct lruvec *lruvec)
+{
+#ifdef CONFIG_MEMCG
+	rcu_read_lock();
+	lruvec = __lruvec_get_live(lruvec);
+	spin_lock_irq(&lruvec_pgdat(lruvec)->lru_lock);
 #else
 	spin_lock_irq(&lruvec_pgdat(lruvec)->lru_lock);
 #endif
 
 	return lruvec;
+}
+
+/**
+ * page_lruvec_live_get - get a live lruvec for a page under RCU
+ * @page: the page
+ *
+ * Same as mem_cgroup_page_lruvec(), except that a page whose memcg
+ * is dying is accounted to the nearest live ancestor, which is
+ * where reparenting would put it anyway.
+ *
+ * Return: the live lruvec, with rcu_read_lock() held. Pair it with
+ * page_lruvec_live_put().
+ */
+static inline struct lruvec *page_lruvec_live_get(struct page *page)
+{
+#ifdef CONFIG_MEMCG
+	rcu_read_lock();
+	return __lruvec_get_live(mem_cgroup_page_lruvec(page,
+							page_pgdat(page)));
+#else
+	return mem_cgroup_page_lruvec(page, page_pgdat(page));
+#endif
+}
+
+static inline void page_lruvec_live_put(const struct lruvec *lruvec)
+{
+#ifdef CONFIG_MEMCG
+	rcu_read_unlock();
+#endif
 }
 
 static inline void lruvec_unlock_irq(struct lruvec *lruvec)
