@@ -661,8 +661,6 @@ void migrate_page_states(struct page *newpage, struct page *page)
 
 	if (PageError(page))
 		SetPageError(newpage);
-	/* Copy the reference state, including PG_referenced */
-	page_migrate_lru_refs(newpage, page);
 	if (PageUptodate(page))
 		SetPageUptodate(newpage);
 	if (TestClearPageActive(page)) {
@@ -670,8 +668,12 @@ void migrate_page_states(struct page *newpage, struct page *page)
 		SetPageActive(newpage);
 	} else if (TestClearPageUnevictable(page))
 		SetPageUnevictable(newpage);
-	if (PageWorkingset(page))
-		SetPageWorkingset(newpage);
+	/*
+	 * Copy the reference state, including PG_referenced and
+	 * PG_workingset, after SetPageUptodate() to reduce false
+	 * stall workingset reading.
+	 */
+	page_migrate_lru_refs(newpage, page);
 	if (PageChecked(page))
 		SetPageChecked(newpage);
 	if (PageMappedToDisk(page))

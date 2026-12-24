@@ -191,7 +191,8 @@ static inline void lru_set_refs_flags(unsigned long *flags, unsigned int refs)
 		*flags |= BIT(PG_referenced);
 	if (refs & BIT(1))
 		*flags |= BIT(PG_workingset);
-	*flags |= ((unsigned long)refs >> 2) << LRU_REFS_PGOFF;
+	if (LRU_REFS_WIDTH)
+		*flags |= ((unsigned long)refs >> 2) << LRU_REFS_PGOFF;
 }
 
 /**
@@ -450,12 +451,16 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
 
 static inline void page_inc_lru_refs(struct page *page, unsigned int flags)
 {
+	/* Should not be called with !CONFIG_LRU_GEN */
+	WARN_ON_ONCE(1);
 }
 
 static inline void page_migrate_lru_refs(struct page *new, const struct page *old)
 {
 	if (test_bit(PG_referenced, &old->flags))
 		SetPageReferenced(new);
+	if (test_bit(PG_workingset, &old->flags))
+		SetPageWorkingset(new);
 }
 
 #endif /* CONFIG_LRU_GEN */
