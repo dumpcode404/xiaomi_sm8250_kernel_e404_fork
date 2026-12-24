@@ -229,7 +229,7 @@ static inline void lru_gen_update_size(struct lruvec *lruvec, struct page *page,
 static inline unsigned long lru_gen_page_seq(struct lruvec *lruvec, struct page *page,
 					     bool reclaiming)
 {
-	int gen;
+	int age;
 	int type = page_is_file_cache(page);
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 
@@ -246,17 +246,19 @@ static inline unsigned long lru_gen_page_seq(struct lruvec *lruvec, struct page 
 	 * |<---------------------------- MAX_NR_GENS ---------------------------->|
 	 */
 	if (PageActive(page))
-		gen = MIN_NR_GENS - PageWorkingset(page);
+		age = MIN_NR_GENS - PageWorkingset(page);
 	else if (reclaiming)
-		gen = MAX_NR_GENS;
+		age = MAX_NR_GENS;
 	else if ((!page_is_file_cache(page) && !PageSwapCache(page)) ||
 		 (PageReclaim(page) &&
 		  (PageDirty(page) || PageWriteback(page))))
-		gen = MIN_NR_GENS;
+		age = MIN_NR_GENS;
 	else
-		gen = MAX_NR_GENS - (PageWorkingset(page) || PageReferenced(page));
+		age = MAX_NR_GENS - (PageWorkingset(page) ||
+				     PageReferenced(page));
 
-	return max(READ_ONCE(lrugen->max_seq) - gen + 1, READ_ONCE(lrugen->min_seq[type]));
+	return max(READ_ONCE(lrugen->max_seq) - age + 1,
+		   READ_ONCE(lrugen->min_seq[type]));
 }
 
 static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bool reclaiming)
