@@ -358,31 +358,6 @@ static void __lru_cache_activate_page(struct page *page)
 }
 
 #ifdef CONFIG_LRU_GEN
-static void page_inc_refs(struct page *page)
-{
-	unsigned long new_flags, old_flags;
-
-	if (PageUnevictable(page))
-		return;
-
-	/* see the comment on LRU_REFS_FLAGS */
-	if (!PageReferenced(page)) {
-		set_mask_bits(&page->flags, LRU_REFS_MASK, BIT(PG_referenced));
-		return;
-	}
-
-	do {
-		old_flags = READ_ONCE(page->flags);
-		if ((old_flags & LRU_REFS_MASK) == LRU_REFS_MASK) {
-			if (!PageWorkingset(page))
-				SetPageWorkingset(page);
-			return;
-		}
-
-		new_flags = old_flags + BIT(LRU_REFS_PGOFF);
-	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
-}
-
 static bool page_clear_refs(struct page *page)
 {
 	struct lru_gen_struct *lrugen;
@@ -392,17 +367,13 @@ static bool page_clear_refs(struct page *page)
 	if (gen < 0)
 		return true;
 
-	set_mask_bits(&page->flags, LRU_REFS_FLAGS | BIT(PG_workingset), 0);
+	set_mask_bits(&page->flags, LRU_REFS_FLAGS, 0);
 
 	lrugen = &mem_cgroup_page_lruvec(page, page_pgdat(page))->lrugen;
 	/* whether can do without shuffling under the LRU lock */
 	return gen == lru_gen_from_seq(READ_ONCE(lrugen->min_seq[type]));
 }
 #else
-static void page_inc_refs(struct page *page)
-{
-}
-
 static bool page_clear_refs(struct page *page)
 {
 	return false;
@@ -424,7 +395,8 @@ void mark_page_accessed(struct page *page)
 	page = compound_head(page);
 
 	if (lru_gen_enabled()) {
-		page_inc_refs(page);
+		if (!PageUnevictable(page))
+			page_inc_lru_refs(page, 0);
 		return;
 	}
 
@@ -456,21 +428,6 @@ static void __folio_cache_add(struct folio *folio)
 {
 	struct page *page = folio_page(folio, 0);
 	struct pagevec *pvec = &get_cpu_var(lru_add_pvec);
-
-	/*
-	 * For refaulted workingset pages, set PG_active so they
-	 * can be added to active generations.
-	 * For prefaulted file pages, mark_page_accessed() sets
-	 * PG_referenced so lru_gen_page_seq() places them into
-	 * the second oldest generation.
-	 */
-	if (lru_gen_enabled() && !PageUnevictable(page) && !PageActive(page) &&
-	    lru_gen_in_fault() && !(current->flags & PF_MEMALLOC)) {
-		if (PageWorkingset(page))
-			SetPageActive(page);
-		else if (!PageReferenced(page))
-			mark_page_accessed(page);
-	}
 
 	get_page(page);
 	if (!pagevec_add(pvec, page) || PageCompound(page))

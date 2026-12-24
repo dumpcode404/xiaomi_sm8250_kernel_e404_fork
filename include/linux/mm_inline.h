@@ -159,26 +159,85 @@ static inline int lru_hist_from_seq(unsigned long seq)
 	return seq % NR_HIST_GENS;
 }
 
-static inline int lru_tier_from_refs(int refs, bool workingset)
+static inline int lru_tier_from_refs(unsigned int refs)
 {
-	VM_WARN_ON_ONCE(refs > BIT(LRU_REFS_WIDTH));
-
-	/* see the comment on MAX_NR_TIERS */
-	return workingset ? MAX_NR_TIERS - 1 : order_base_2(refs);
-}
-
-static inline int page_lru_refs(struct page *page)
-{
-	unsigned long flags = READ_ONCE(page->flags);
-
-	if (!(flags & BIT(PG_referenced)))
+	/* The refs range must map into the tier index space. */
+	BUILD_BUG_ON(BIT(LRU_TIER_MAX) < LRU_REFS_MAX);
+	VM_WARN_ON_ONCE(refs > LRU_REFS_MAX);
+	if (refs < LRU_REFS_WORKINGSET)
 		return 0;
-	/*
-	 * Return the total number of accesses including PG_referenced. Also see
-	 * the comment on LRU_REFS_FLAGS.
-	 */
-	return ((flags & LRU_REFS_MASK) >> LRU_REFS_PGOFF) + 1;
+	return fls(refs - 1);
 }
+
+/**
+ * lru_set_refs_flags() - set the LRU referenced count in a flags word
+ * @flags: pointer to the page flags
+ * @refs: referenced / access count number, between 0 and LRU_REFS_MAX,
+ * inclusive.
+ *
+ * PG_referenced and PG_workingset are used as the lower two bits of the
+ * refs counter, and the extra bits hold the remaining higher bits.
+ * refs == 0 means both flags and the extra bits are all unset.
+ * refs == 1 / 2 / 3 means PG_referenced and PG_workingset encode the
+ * low two bits in binary order.
+ */
+static inline void lru_set_refs_flags(unsigned long *flags, unsigned int refs)
+{
+	VM_WARN_ON_ONCE(refs > LRU_REFS_MAX);
+	BUILD_BUG_ON(LRU_REFS_MASK & (BIT(PG_referenced) | BIT(PG_workingset)));
+
+	*flags &= ~LRU_REFS_FLAGS;
+	if (refs & BIT(0))
+		*flags |= BIT(PG_referenced);
+	if (refs & BIT(1))
+		*flags |= BIT(PG_workingset);
+	*flags |= ((unsigned long)refs >> 2) << LRU_REFS_PGOFF;
+}
+
+/**
+ * lru_get_refs_flags() - read the LRU referenced count from a flags word
+ * @flags: the page flags
+ *
+ * Reads the LRU referenced count set by lru_set_refs_flags().
+ */
+static inline unsigned int lru_get_refs_flags(unsigned long flags)
+{
+	unsigned int refs;
+
+	/* Decode the per-page reference state. */
+	refs = !!(flags & BIT(PG_referenced));
+	refs |= !!(flags & BIT(PG_workingset)) << 1;
+	refs |= ((flags & LRU_REFS_MASK) >> LRU_REFS_PGOFF) << 2;
+	return refs;
+}
+
+static inline unsigned int page_lru_refs(struct page *page)
+{
+	return lru_get_refs_flags(READ_ONCE(page->flags));
+}
+
+/*
+ * Referenced at least twice. Unlike lru_refs_is_active() this is not
+ * bounds-checked: page_inc_lru_refs() evaluates refs unclamped.
+ */
+static inline bool lru_refs_is_workingset(unsigned int refs)
+{
+	return refs >= LRU_REFS_WORKINGSET;
+}
+
+static inline void page_set_lru_refs(struct page *page, unsigned int refs)
+{
+	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
+
+	do {
+		new_flags = old_flags;
+		lru_set_refs_flags(&new_flags, refs);
+		if (new_flags == old_flags)
+			break;
+	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
+}
+
+void page_inc_lru_refs(struct page *page, unsigned int flags);
 
 static inline int page_lru_gen(struct page *page)
 {
@@ -187,9 +246,30 @@ static inline int page_lru_gen(struct page *page)
 	return ((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 }
 
+static inline int lru_get_gen_flags(unsigned long flags)
+{
+	return ((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
+}
+
+static inline void lru_set_gen_flags(unsigned long *flags, int gen)
+{
+	*flags &= ~LRU_GEN_MASK;
+	*flags |= (gen + 1UL) << LRU_GEN_PGOFF;
+}
+
+static inline bool lru_gen_is_old(struct lruvec *lruvec, int type, int gen)
+{
+	unsigned long min_seq = READ_ONCE(lruvec->lrugen.min_seq[type]);
+
+	/* The MIN_NR_GENS oldest generations, which eviction scans next */
+	BUILD_BUG_ON(MIN_NR_GENS != 2);
+	return gen == lru_gen_from_seq(min_seq) ||
+	       gen == lru_gen_from_seq(min_seq + 1);
+}
+
 static inline bool lru_gen_is_active(struct lruvec *lruvec, int gen)
 {
-	unsigned long max_seq = lruvec->lrugen.max_seq;
+	unsigned long max_seq = READ_ONCE(lruvec->lrugen.max_seq);
 
 	VM_WARN_ON_ONCE(gen >= MAX_NR_GENS);
 
@@ -236,21 +316,18 @@ static inline unsigned long lru_gen_page_seq(struct lruvec *lruvec, struct page 
 	int age;
 	int type = page_is_file_cache(page);
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
+	bool workingset = lru_refs_is_workingset(page_lru_refs(page));
 
 	/*
-	 * +-----------------------------------+-----------------------------------+
-	 * | Accessed through page tables and  | Accessed through file descriptors |
-	 * | promoted by page_update_gen()     | and protected by page_inc_gen()   |
-	 * +-----------------------------------+-----------------------------------+
-	 * | PG_active (set while isolated)    |                                   |
-	 * +-----------------+-----------------+-----------------+-----------------+
-	 * |  PG_workingset  |  PG_referenced  |  PG_workingset  |  LRU_REFS_FLAGS |
-	 * +-----------------------------------+-----------------------------------+
-	 * |<---------- MIN_NR_GENS ---------->|                                   |
-	 * |<---------------------------- MAX_NR_GENS ---------------------------->|
+	 * Accessed through page tables (promoted by
+	 * page_inc_lru_refs_walk) or through file descriptors
+	 * (promoted by page_inc_lru_refs): PG_active is set at
+	 * isolation or refault; workingset pages (refs >=
+	 * LRU_REFS_WORKINGSET) are placed in the newest
+	 * MIN_NR_GENS generations.
 	 */
 	if (PageActive(page))
-		age = MIN_NR_GENS - PageWorkingset(page);
+		age = MIN_NR_GENS - workingset;
 	else if (reclaiming)
 		age = MAX_NR_GENS;
 	else if ((!page_is_file_cache(page) && !PageSwapCache(page)) ||
@@ -258,8 +335,7 @@ static inline unsigned long lru_gen_page_seq(struct lruvec *lruvec, struct page 
 		  (PageDirty(page) || PageWriteback(page))))
 		age = MIN_NR_GENS;
 	else
-		age = MAX_NR_GENS - (PageWorkingset(page) ||
-				     PageReferenced(page));
+		age = MAX_NR_GENS - workingset;
 
 	return max(READ_ONCE(lrugen->max_seq) - age + 1,
 		   READ_ONCE(lrugen->min_seq[type]));
@@ -276,6 +352,7 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 	enum lru_list lru = type * LRU_INACTIVE_FILE;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 
+	BUILD_BUG_ON(BIT(LRU_GEN_WIDTH - 1) != MAX_NR_GENS);
 	VM_WARN_ON_ONCE_PAGE(gen != -1, page);
 
 	if (PageUnevictable(page) || !lrugen->enabled)
@@ -341,10 +418,7 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
  */
 static inline void page_migrate_lru_refs(struct page *new, const struct page *old)
 {
-	unsigned long refs = READ_ONCE(old->flags) & LRU_REFS_MASK;
-
-	BUILD_BUG_ON(LRU_REFS_MASK & BIT(PG_referenced));
-	set_mask_bits(&new->flags, LRU_REFS_MASK, refs);
+	page_set_lru_refs(new, page_lru_refs(old));
 }
 
 #else
@@ -372,6 +446,10 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bool reclaiming)
 {
 	return false;
+}
+
+static inline void page_inc_lru_refs(struct page *page, unsigned int flags)
+{
 }
 
 static inline void page_migrate_lru_refs(struct page *new, const struct page *old)

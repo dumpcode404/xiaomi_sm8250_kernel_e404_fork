@@ -1069,34 +1069,210 @@ static inline bool is_exec_file_page(struct page *page,
 #ifdef CONFIG_LRU_GEN
 
 /*
- * Only used on a mapped page in the eviction (rmap walk) path, where promotion
- * needs to be done by taking the page off the LRU list and then adding it back
- * with PG_active set. In contrast, the aging (page table walk) path uses
- * page_update_gen().
+ * The page_inc_lru_refs{_*} helpers below collect the referenced info
+ * (hotness) from the page table walker, the rmap walk upon eviction, the
+ * rmap look-around, and file descriptors (mark_page_accessed).
+ *
+ * Each access adds one to the refs count, capped at LRU_REFS_MAX.  A
+ * fresh page's refs go from 0 to LRU_REFS_REFERENCED to
+ * LRU_REFS_WORKINGSET, and so on.
+ *
+ * Mapped access (PT, LRU_REF_MAPPED) has a higher priority since the
+ * accessed bit is sticky (it under-counts repeated accesses) and a fault
+ * could be more costly than FD I/O. So, a page table access always
+ * promotes a page on an expiring gen by at least one gen. And starting
+ * from the second access (refs == LRU_REFS_WORKINGSET), it moves the page
+ * to the newest gen. Executable file pages promote on their first access
+ * to avoid I/O thrashing. The refs are increased at a normal pace though.
+ *
+ * File descriptor accesses (FD) are a precise access method. So, only
+ * since the second access (refs == LRU_REFS_WORKINGSET), every access
+ * will promote a page if the page is on an expiring gen (close to
+ * min_seq). If the page is not on an expiring gen, it will be promoted
+ * when its refs exceed LRU_REFS_MAX; the newest gen just saturates.
+ *
+ * Promotion, regarding the source, always caps the refs at
+ * LRU_REFS_PROTECTED, so pages in a newer gen start at or below the
+ * protected tier, and pages with lower refs in a newer gen are logically
+ * hotter than a page in an older gen with higher refs.
+ *
+ * A page with refs at or above LRU_REFS_WORKINGSET is considered a
+ * workingset, and the tiers starting there engage PID protection.
+ * PID-protected pages (page_inc_gen) are capped at
+ * LRU_REFS_WORKINGSET independently to make full use of tiering.
  */
-static bool lru_gen_set_refs(struct page *page, unsigned long vm_flags)
+
+/**
+ * page_inc_lru_refs - Update the page's LRU refs and lazily promote it.
+ * @page: The page being accessed.
+ * @flags: The type of ref: FD access, or mapped access optionally with
+ * executable access.
+ *
+ * Used by both cache access (flags == 0) and page table access (flags ==
+ * LRU_REF_MAPPED, optionally with LRU_REF_EXEC).
+ * Context: The caller must keep the page alive by a reference or the page
+ * table lock of a mapped page.
+ */
+void page_inc_lru_refs(struct page *page, unsigned int flags)
 {
-	/* see the comment on LRU_REFS_FLAGS */
-	if (!PageReferenced(page) && !PageWorkingset(page)) {
-		/* Activate file-backed executable pages after first usage. */
-		if (is_exec_file_page(page, vm_flags)) {
-			set_mask_bits(&page->flags, LRU_REFS_FLAGS, BIT(PG_workingset));
-			return true;
+	int max_gen;
+	int type, refs, old_gen, gen;
+	unsigned long new_flags, old_flags, max_seq;
+	struct lru_gen_struct *lrugen;
+	struct lruvec *lruvec = NULL;
+
+	type = page_is_file_cache(page);
+	old_flags = READ_ONCE(page->flags);
+	do {
+		new_flags = old_flags;
+		old_gen = lru_get_gen_flags(old_flags);
+		refs = lru_get_refs_flags(old_flags) + 1;
+		gen = old_gen;
+		if (old_gen < 0 || (!flags && refs == LRU_REFS_REFERENCED))
+			goto out;
+		/*
+		 * Lock the lruvec if the page is on-list. We are already
+		 * doing lazy promotion so in theory we don't need this,
+		 * but for now, concurrent aging would still corrupt the
+		 * size counters.  This is a temporary limitation and
+		 * will be lifted very soon, so the lock here is not a
+		 * performance concern.
+		 */
+		if (!lruvec) {
+			lruvec = page_lruvec_live_get(page);
+			spin_lock_irq(&lruvec_pgdat(lruvec)->lru_lock);
+			lrugen = &lruvec->lrugen;
 		}
+		max_seq = READ_ONCE(lrugen->max_seq);
+		max_gen = lru_gen_from_seq(max_seq);
+		if (old_gen == max_gen)
+			goto out;
 
-		set_mask_bits(&page->flags, LRU_REFS_MASK, BIT(PG_referenced));
-		return false;
+		if (flags & (LRU_REF_MAPPED | LRU_REF_EXEC)) {
+			/* Promote second page table access or executable */
+			if (refs > LRU_REFS_REFERENCED || flags & LRU_REF_EXEC)
+				gen = max_gen;
+			/* First access only defers eviction */
+			else if (lru_gen_is_old(lruvec, type, old_gen))
+				gen = (old_gen + 1) % MAX_NR_GENS;
+			refs = min(refs, LRU_REFS_PROTECTED);
+		} else if (refs > LRU_REFS_MAX) {
+			/* LRU refs counting overflow, bump the gen */
+			gen = (old_gen + 1) % MAX_NR_GENS;
+			refs = LRU_REFS_PROTECTED;
+		} else if (lru_refs_is_workingset(refs) &&
+			   lru_gen_is_old(lruvec, type, old_gen)) {
+			/* Defer eviction of just accessed workingset */
+			gen = (old_gen + 1) % MAX_NR_GENS;
+			refs = min(refs, LRU_REFS_PROTECTED);
+		}
+out:
+		refs = min(refs, LRU_REFS_MAX);
+		lru_set_refs_flags(&new_flags, refs);
+		if (gen != old_gen)
+			lru_set_gen_flags(&new_flags, gen);
+		if (new_flags == old_flags)
+			break;
+	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
+
+	if (gen != old_gen)
+		lru_gen_update_size(lruvec, page, old_gen, gen);
+	if (lruvec) {
+		spin_unlock_irq(&lruvec_pgdat(lruvec)->lru_lock);
+		page_lruvec_live_put(lruvec);
 	}
+}
 
-	/* Promote on second access */
-	if (page_lru_refs(page) > 1)
-		set_mask_bits(&page->flags, LRU_REFS_FLAGS, BIT(PG_workingset));
-	else
-		mark_page_accessed(page);
-	return true;
+/**
+ * page_inc_lru_refs_walk - Update the page's LRU refs and lazily promote it.
+ * @page: The page.
+ * @lruvec: The lruvec the page belongs to.
+ * @vm_flags: The flags of the VMA being walked.
+ * @new_gen: The gen the page is moved to; may be unchanged.
+ * @type: Returns the page's type: file or anon.
+ *
+ * Similar to page_inc_lru_refs(), but for the page table walker and the
+ * look-around. The LRU size accounting is batched by the caller for
+ * better performance.
+ *
+ * Return: The old generation the page belongs to if the page is still
+ * on the LRU and not in the newest generation, or -1 otherwise. -1 means
+ * the page should not be promoted and @new_gen is not set.
+ */
+static int page_inc_lru_refs_walk(struct page *page, struct lruvec *lruvec,
+				  unsigned long vm_flags,
+				  int *new_gen, int *type)
+{
+	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
+	int refs, gen, max_gen, ret;
+	unsigned long max_seq;
+
+	do {
+		max_seq = READ_ONCE(lruvec->lrugen.max_seq);
+		max_gen = lru_gen_from_seq(max_seq);
+		gen = lru_get_gen_flags(old_flags);
+		refs = lru_get_refs_flags(old_flags) + 1;
+		*type = page_flags_is_file_cache(&old_flags);
+		new_flags = old_flags;
+
+		if (gen >= 0 && gen != max_gen) {
+			ret = gen;
+			/* Promote second page table access or executable */
+			if (lru_refs_is_workingset(refs) ||
+			    is_exec_file_page(page, vm_flags))
+				*new_gen = max_gen;
+			/* First access only defers eviction */
+			else if (lru_gen_is_old(lruvec, *type, gen))
+				*new_gen = (gen + 1) % MAX_NR_GENS;
+			else
+				*new_gen = gen;
+			lru_set_gen_flags(&new_flags, *new_gen);
+			refs = min(refs, LRU_REFS_PROTECTED);
+			lru_set_refs_flags(&new_flags, refs);
+		} else {
+			ret = -1;
+			lru_set_refs_flags(&new_flags, min(refs, LRU_REFS_MAX));
+		}
+		if (new_flags == old_flags)
+			break;
+	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
+
+	return ret;
+}
+
+/**
+ * page_inc_lru_refs_isolated - Update the page's LRU refs
+ * @page: The page.
+ * @vm_flags: The flags of all the VMAs that referenced the page.
+ *
+ * Similar to page_inc_lru_refs(), but the page is isolated.  Only used
+ * on mapped pages upon the final eviction RMAP walk. Since the page is
+ * isolated, page promotion needs to be done by the caller.
+ *
+ * Return: true if the caller should activate the page, false to put it
+ * back in an older gen and wait for a second chance.
+ */
+static bool page_inc_lru_refs_isolated(struct page *page,
+				       unsigned long vm_flags)
+{
+	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
+	unsigned int refs;
+
+	do {
+		new_flags = old_flags;
+		refs = lru_get_refs_flags(old_flags) + 1;
+		refs = min(refs, LRU_REFS_PROTECTED);
+		lru_set_refs_flags(&new_flags, refs);
+		if (new_flags == old_flags)
+			break;
+	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
+	/* Promote second page table access or executable */
+	return lru_refs_is_workingset(refs) ||
+	       is_exec_file_page(page, vm_flags);
 }
 #else
-static bool lru_gen_set_refs(struct page *page, unsigned long vm_flags)
+static bool page_inc_lru_refs_isolated(struct page *page,
+				       unsigned long vm_flags)
 {
 	return false;
 }
@@ -1129,7 +1305,8 @@ static enum page_references page_check_references(struct folio *folio,
 		if (!referenced_ptes)
 			return PAGEREF_RECLAIM;
 
-		return lru_gen_set_refs(&folio->page, vm_flags) ? PAGEREF_ACTIVATE : PAGEREF_KEEP;
+		return page_inc_lru_refs_isolated(&folio->page, vm_flags) ?
+		       PAGEREF_ACTIVATE : PAGEREF_KEEP;
 	}
 
 	referenced_page = TestClearPageReferenced(&folio->page);
@@ -3425,52 +3602,23 @@ static bool positive_ctrl_err(struct ctrl_pos *sp, struct ctrl_pos *pv)
  *                          the aging
  ******************************************************************************/
 
-static int page_update_gen(struct page *page, int gen, int *type, unsigned long vm_flags)
-{
-	unsigned long new_flags, old_flags;
-
-	VM_WARN_ON_ONCE(gen >= MAX_NR_GENS);
-	VM_WARN_ON_ONCE(!rcu_read_lock_held());
-
-	/* see the comment on LRU_REFS_FLAGS */
-	if (!PageReferenced(page) && !PageWorkingset(page) &&
-	    !is_exec_file_page(page, vm_flags)) {
-		set_mask_bits(&page->flags, LRU_REFS_MASK, BIT(PG_referenced));
-		return -1;
-	}
-
-	do {
-		old_flags = READ_ONCE(page->flags);
-
-		/* lru_gen_del_page() has isolated this page? */
-		if (!(old_flags & LRU_GEN_MASK))
-			return -1;
-
-		new_flags = old_flags & ~(LRU_GEN_MASK | LRU_REFS_FLAGS);
-		new_flags |= ((gen + 1UL) << LRU_GEN_PGOFF) | BIT(PG_workingset);
-	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
-
-	*type = page_flags_is_file_cache(&old_flags);
-	return ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
-}
-
 /*
- * Page-based equivalent of upstream walk_update_folio(): read max_seq
- * fresh for every updated page instead of reusing the generation
- * snapshotted at walk entry, so pages promoted mid-walk by a racing
- * aging pass are compared against the current generation.
+ * Page-based equivalent of upstream walk_update_folio(): the walk
+ * helper re-reads max_seq inside its cmpxchg loop for every updated
+ * page, so pages promoted mid-walk by a racing aging pass are
+ * compared against the current generation.
  */
 static int walk_update_page(struct vm_area_struct *vma, struct lruvec *lruvec,
 			    struct page *page, int *type, int *new_gen)
 {
-	*new_gen = lru_gen_from_seq(READ_ONCE(lruvec->lrugen.max_seq));
-	return page_update_gen(page, *new_gen, type, vma->vm_flags);
+	return page_inc_lru_refs_walk(page, lruvec, vma->vm_flags,
+				    new_gen, type);
 }
 
 static int __page_inc_gen(struct page *page, int old_gen, bool *increased)
 {
 	unsigned long new_flags, old_flags;
-	int new_gen;
+	int refs, new_gen;
 
 	do {
 		old_flags = READ_ONCE(page->flags);
@@ -3478,7 +3626,7 @@ static int __page_inc_gen(struct page *page, int old_gen, bool *increased)
 		VM_WARN_ON_ONCE_PAGE(!(old_flags & LRU_GEN_MASK), page);
 
 		new_gen = ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
-		/* page_update_gen() has promoted this page? */
+		/* page_inc_lru_refs() has promoted this page? */
 		if (new_gen >= 0 && new_gen != old_gen) {
 			if (increased)
 				*increased = false;
@@ -3486,9 +3634,10 @@ static int __page_inc_gen(struct page *page, int old_gen, bool *increased)
 		}
 
 		new_gen = (old_gen + 1) % MAX_NR_GENS;
-
-		new_flags = old_flags & ~(LRU_GEN_MASK | LRU_REFS_FLAGS);
-		new_flags |= (new_gen + 1UL) << LRU_GEN_PGOFF;
+		refs = lru_get_refs_flags(old_flags);
+		new_flags = old_flags;
+		lru_set_gen_flags(&new_flags, new_gen);
+		lru_set_refs_flags(&new_flags, min(refs, LRU_REFS_WORKINGSET));
 	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 
 	if (increased)
@@ -3776,11 +3925,6 @@ restart:
 		old_gen = walk_update_page(walk->vma, priv->lruvec, page, &type, &new_gen);
 		if (old_gen >= 0 && old_gen != new_gen)
 			update_batch_size(priv, page, old_gen, new_gen, type);
-		else if (lru_gen_set_refs(page, walk->vma->vm_flags)) {
-			old_gen = page_lru_gen(page);
-			if (old_gen >= 0 && old_gen != new_gen)
-				folio_activate(page_folio(page));
-		}
 	}
 
 	if (i < PTRS_PER_PTE && get_next_vma(walk, PMD_MASK, PAGE_SIZE, &start, &end))
@@ -3861,11 +4005,6 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long next, struct vm_area
 		old_gen = walk_update_page(vma, priv->lruvec, page, &type, &new_gen);
 		if (old_gen >= 0 && old_gen != new_gen)
 			update_batch_size(priv, page, old_gen, new_gen, type);
-		else if (lru_gen_set_refs(page, vma->vm_flags)) {
-			old_gen = page_lru_gen(page);
-			if (old_gen >= 0 && old_gen != new_gen)
-				folio_activate(page_folio(page));
-		}
 next:
 		i = i > MIN_LRU_BATCH ? 0 :
 		    find_next_bit(bitmap, MIN_LRU_BATCH, i) + 1;
@@ -4134,8 +4273,8 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
 		while (pos != head) {
 			struct page *page = list_entry(pos, struct page, lru);
 			long nr_pages = hpage_nr_pages(page);
-			int refs = page_lru_refs(page);
-			bool workingset = PageWorkingset(page);
+			unsigned int refs = page_lru_refs(page);
+			int tier = lru_tier_from_refs(refs);
 			bool gen_increased;
 
 			pos = pos->next;
@@ -4158,9 +4297,7 @@ static bool inc_min_seq(struct lruvec *lruvec, int type, int swappiness)
 			if (gen_increased) {
 				batch_end = &page->lru;
 				delta += nr_pages;
-				/* don't count the workingset being lazily promoted */
-				if (refs + workingset != BIT(LRU_REFS_WIDTH) + 1) {
-					int tier = lru_tier_from_refs(refs, workingset);
+				{
 					int hist = lru_hist_from_seq(lrugen->min_seq[type]);
 
 					WRITE_ONCE(lrugen->protected[hist][type][tier],
@@ -4723,9 +4860,8 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 	int gen = page_lru_gen(page);
 	int type = page_is_file_cache(page);
 	int zone = page_zonenum(page);
-	int refs = page_lru_refs(page);
-	bool workingset = PageWorkingset(page);
-	int tier = lru_tier_from_refs(refs, workingset);
+	unsigned int refs = page_lru_refs(page);
+	int tier = lru_tier_from_refs(refs);
 	int delta = hpage_nr_pages(page);
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 
@@ -4749,17 +4885,14 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 	}
 
 	/* protected */
-	if (tier > tier_idx || refs + workingset == BIT(LRU_REFS_WIDTH) + 1) {
+	if (tier > tier_idx) {
+		int hist = lru_hist_from_seq(lrugen->min_seq[type]);
+
 		gen = page_inc_gen(lruvec, page);
 		list_move(&page->lru, &lrugen->lists[gen][type][zone]);
 
-		/* don't count the workingset being lazily promoted */
-		if (refs + workingset != BIT(LRU_REFS_WIDTH) + 1) {
-			int hist = lru_hist_from_seq(lrugen->min_seq[type]);
-
-			WRITE_ONCE(lrugen->protected[hist][type][tier],
-				   lrugen->protected[hist][type][tier] + delta);
-		}
+		WRITE_ONCE(lrugen->protected[hist][type][tier],
+			   lrugen->protected[hist][type][tier] + delta);
 		return true;
 	}
 
@@ -4784,10 +4917,6 @@ static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_c
 		return false;
 
 	ClearPageLRU(page);
-
-	/* see the comment on LRU_REFS_FLAGS */
-	if (!PageReferenced(page))
-		set_mask_bits(&page->flags, LRU_REFS_MASK, 0);
 
 	success = lru_gen_del_page(lruvec, page, true);
 	VM_WARN_ON_ONCE_PAGE(!success, page);
@@ -4880,13 +5009,14 @@ static int get_tier_idx(struct lruvec *lruvec, int type)
 	struct ctrl_pos sp, pv = {};
 
 	/*
-	 * To leave a margin for fluctuations, use a larger gain factor (2:3).
-	 * This value is chosen because any other tier would have at least twice
-	 * as many refaults as the first tier.
+	 * To leave a margin for fluctuations, use a larger gain factor (1:2).
+	 * Stop at the first tier whose refault rate is clearly worse than
+	 * that of the cumulative mass of the tiers below it; the PID
+	 * protects the tiers above it.
 	 */
-	read_ctrl_pos(lruvec, type, LRU_TIER_MIN, LRU_TIER_MIN, 2, &sp);
 	for (tier = LRU_TIER_MIN + 1; tier <= LRU_TIER_MAX; tier++) {
-		read_ctrl_pos(lruvec, type, tier, tier, 3, &pv);
+		read_ctrl_pos(lruvec, type, LRU_TIER_MIN, tier - 1, 1, &sp);
+		read_ctrl_pos(lruvec, type, tier, tier, 2, &pv);
 		if (!positive_ctrl_err(&sp, &pv))
 			break;
 	}
@@ -5055,12 +5185,13 @@ retry:
 		}
 
 		/*
-		 * See the comments on LRU_REFS_FLAGS.
-		 *
-		 * The rejected pages are never added to the oldest generation,
-		 * so this effectively promotes them by at least one generation.
+		 * Putback keeps rejected pages beyond scanned_seq when
+		 * possible. PG_active and refs are placement hints; cap
+		 * refs to retain workingset history without carrying a
+		 * high tier into the new gen.
 		 */
-		set_mask_bits(&page->flags, LRU_REFS_MASK, 0);
+		page_set_lru_refs(page, min(page_lru_refs(page),
+					    LRU_REFS_WORKINGSET));
 		if (lru_gen_page_seq(lruvec, page, false) == min_seq[type])
 			set_mask_bits(&page->flags, LRU_REFS_FLAGS, BIT(PG_active));
 	}

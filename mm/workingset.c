@@ -266,7 +266,13 @@ static inline void mod_lruvec_state_cond(struct lruvec *lruvec,
  * the token to record whether the page was evicted by memcg reclaim.
  */
 #define LRU_GEN_MEMCG_RECLAIM_WIDTH	1
-#define LRU_GEN_TOKEN_SHIFT	(LRU_REFS_WIDTH + LRU_GEN_MEMCG_RECLAIM_WIDTH)
+/*
+ * LRU refs uses LRU_REFS_WIDTH + 2 bits, the 2 bits being PG_workingset
+ * and PG_referenced.  The lowest bit is recorded in the workingset field
+ * of the shadow entry (to reuse pack_shadow()).
+ */
+#define LRU_REFS_BITS		((LRU_REFS_WIDTH + 2) - 1)
+#define LRU_GEN_TOKEN_SHIFT	(LRU_REFS_BITS + LRU_GEN_MEMCG_RECLAIM_WIDTH)
 
 void *lru_gen_eviction(struct page *page, struct mem_cgroup *target_memcg)
 {
@@ -276,10 +282,9 @@ void *lru_gen_eviction(struct page *page, struct mem_cgroup *target_memcg)
 	struct lruvec *lruvec;
 	struct lru_gen_struct *lrugen;
 	int type = page_is_file_cache(page);
-	int refs = page_lru_refs(page);
+	unsigned int refs = page_lru_refs(page);
 	int delta = hpage_nr_pages(page);
-	bool workingset = PageWorkingset(page);
-	int tier = lru_tier_from_refs(refs, workingset);
+	int tier = lru_tier_from_refs(refs);
 	struct mem_cgroup *memcg = page_memcg(page);
 	struct pglist_data *pgdat = page_pgdat(page);
 	bool memcg_reclaim = target_memcg &&
@@ -294,19 +299,20 @@ void *lru_gen_eviction(struct page *page, struct mem_cgroup *target_memcg)
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	lrugen = &lruvec->lrugen;
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	token = (min_seq << LRU_REFS_WIDTH) | max(refs - 1, 0);
+	token = (min_seq << LRU_REFS_BITS) | (refs >> 1);
 	token = (token << LRU_GEN_MEMCG_RECLAIM_WIDTH) | memcg_reclaim;
 
 	hist = lru_hist_from_seq(min_seq);
 	atomic_long_add(delta, &lrugen->evicted[hist][type][tier]);
 
-	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, workingset, type);
+	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, refs & 1, type);
 }
 
 void lru_gen_refault(struct page *page, void *shadow)
 {
 	bool recent;
-	int hist, tier, refs;
+	int hist, tier;
+	unsigned int refs;
 	int memcg_id;
 	bool workingset;
 	unsigned long token;
@@ -363,25 +369,27 @@ void lru_gen_refault(struct page *page, void *shadow)
 		goto unlock;
 
 	hist = lru_hist_from_seq(min_seq);
-	refs = (token & (BIT(LRU_REFS_WIDTH) - 1)) + 1;
-	tier = lru_tier_from_refs(refs, workingset);
+	refs = ((token & (BIT(LRU_REFS_BITS) - 1)) << 1) + workingset;
+	tier = lru_tier_from_refs(refs);
 	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
 
-	if (workingset) {
-		/*
-		 * see __lru_cache_add() where SetPageActive() will be
-		 * called for workingset pages
-		 */
-		if (lru_gen_in_fault())
+	/*
+	 * Activate a fault-driven refault page, which would have been
+	 * promoted had it stayed in memory.
+	 */
+	if (refs >= LRU_REFS_REFERENCED) {
+		if (lru_gen_in_fault()) {
+			SetPageActive(page);
 			mod_lruvec_state_cond(lruvec, WORKINGSET_ACTIVATE, delta,
-					  skip_global_acct);
+					      skip_global_acct);
+		}
+		/* Refault is also promotion; cap refs like inc_refs. */
+		page_set_lru_refs(page, min(refs, LRU_REFS_PROTECTED));
+	}
 
-		SetPageWorkingset(page);
+	if (lru_refs_is_workingset(refs))
 		mod_lruvec_state_cond(lruvec, WORKINGSET_RESTORE, delta,
-					  skip_global_acct);
-	} else
-		set_mask_bits(&page->flags, LRU_REFS_MASK,
-			      (refs - 1UL) << LRU_REFS_PGOFF);
+				      skip_global_acct);
 unlock:
 	rcu_read_unlock();
 }
