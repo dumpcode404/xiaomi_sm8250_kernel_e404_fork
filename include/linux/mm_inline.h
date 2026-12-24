@@ -159,6 +159,15 @@ static inline int lru_hist_from_seq(unsigned long seq)
 	return seq % NR_HIST_GENS;
 }
 
+static inline int lru_get_gen_flags(unsigned long flags)
+{
+	int gen = (int)((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF);
+
+	/* The gen is stored offset by one, so zero means off-list */
+	VM_WARN_ON_ONCE(gen > MAX_NR_GENS);
+	return gen - 1;
+}
+
 static inline int lru_tier_from_refs(unsigned int refs)
 {
 	/* The refs range must map into the tier index space. */
@@ -247,10 +256,6 @@ static inline int page_lru_gen(struct page *page)
 	return ((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 }
 
-static inline int lru_get_gen_flags(unsigned long flags)
-{
-	return ((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
-}
 
 static inline void lru_set_gen_flags(unsigned long *flags, int gen)
 {
@@ -464,6 +469,32 @@ static inline void page_migrate_lru_refs(struct page *new, const struct page *ol
 }
 
 #endif /* CONFIG_LRU_GEN */
+
+/**
+ * page_inc_lru_refs_fast - Bump page refs count without promotion.
+ * @page: the page
+ *
+ * Raise refs from 0 to LRU_REFS_REFERENCED and leave hotter pages
+ * untouched. For a page off the gen lists with MGLRU off, a plain
+ * PG_referenced set. This replaces SetPageReferenced(), which corrupts
+ * the MGLRU refs count, for paths that must stay cheap like GUP-fast: no
+ * lruvec lookup, accounting or promotion. Use mark_page_accessed()
+ * everywhere else.
+ */
+static inline void page_inc_lru_refs_fast(struct page *page)
+{
+	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
+
+	do {
+		if (old_flags & BIT(PG_referenced))
+			break;
+		if (lru_get_gen_flags(old_flags) >= 0 || lru_gen_enabled()) {
+			if (old_flags & LRU_REFS_FLAGS)
+				break;
+		}
+		new_flags = old_flags | BIT(PG_referenced);
+	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
+}
 
 static __always_inline void add_page_to_lru_list(struct page *page,
 				struct lruvec *lruvec)
