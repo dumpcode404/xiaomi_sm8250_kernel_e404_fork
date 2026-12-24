@@ -6022,6 +6022,18 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
 	child_lruvec = get_lruvec(memcg, nid);
 	parent_lruvec = get_lruvec(parent, nid);
 
+	/*
+	 * lruvec->pgdat is initialized lazily (see mem_cgroup_page_lruvec()
+	 * and get_lruvec()); a memcg that never had a page charged on this
+	 * node, or the node lruvec itself, can still carry NULL here.
+	 * __update_lru_size() dereferences it via lruvec_pgdat(), so fill
+	 * it in idempotently before taking the lock.
+	 */
+	if (!child_lruvec->pgdat)
+		child_lruvec->pgdat = pgdat;
+	if (!parent_lruvec->pgdat)
+		parent_lruvec->pgdat = pgdat;
+
 	spin_lock_irq(&pgdat->lru_lock);
 
 	for (zid = 0; zid < MAX_NR_ZONES; zid++) {
