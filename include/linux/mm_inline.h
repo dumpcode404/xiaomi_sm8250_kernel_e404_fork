@@ -197,21 +197,9 @@ static inline void lru_gen_update_size(struct lruvec *lruvec, struct page *page,
 	if (new_gen >= 0)
 		atomic_long_add(delta, &lrugen->nr_pages[new_gen][type][zone]);
 
-	/* addition */
-	if (old_gen < 0) {
-		if (lru_gen_is_active(lruvec, new_gen))
-			lru += LRU_ACTIVE;
-		__update_lru_size(lruvec, lru, zone, delta);
+	/* return now if not a promotion */
+	if (old_gen < 0 || new_gen < 0)
 		return;
-	}
-
-	/* deletion */
-	if (new_gen < 0) {
-		if (lru_gen_is_active(lruvec, old_gen))
-			lru += LRU_ACTIVE;
-		__update_lru_size(lruvec, lru, zone, -delta);
-		return;
-	}
 
 	/* promotion */
 	if (!lru_gen_is_active(lruvec, old_gen) && lru_gen_is_active(lruvec, new_gen)) {
@@ -266,6 +254,8 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 	int gen = page_lru_gen(page);
 	int type = page_is_file_cache(page);
 	int zone = page_zonenum(page);
+	int delta = hpage_nr_pages(page);
+	enum lru_list lru = type * LRU_INACTIVE_FILE;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 
 	VM_WARN_ON_ONCE_PAGE(gen != -1, page);
@@ -280,6 +270,10 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 	set_mask_bits(&page->flags, LRU_GEN_MASK | BIT(PG_active), flags);
 
 	lru_gen_update_size(lruvec, page, -1, gen);
+	if (lru_gen_is_active(lruvec, gen))
+		lru += LRU_ACTIVE;
+	__update_lru_size(lruvec, lru, zone, delta);
+
 	/* for rotate_reclaimable_page() */
 	if (reclaiming)
 		list_add_tail(&page->lru, &lrugen->lists[gen][type][zone]);
@@ -293,6 +287,9 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
 {
 	unsigned long flags;
 	int gen = page_lru_gen(page);
+	int zone = page_zonenum(page);
+	int delta = hpage_nr_pages(page);
+	enum lru_list lru = page_is_file_cache(page) * LRU_INACTIVE_FILE;
 
 	if (gen < 0)
 		return false;
@@ -305,6 +302,9 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
 	set_mask_bits(&page->flags, LRU_GEN_MASK, flags);
 
 	lru_gen_update_size(lruvec, page, gen, -1);
+	if (lru_gen_is_active(lruvec, gen))
+		lru += LRU_ACTIVE;
+	__update_lru_size(lruvec, lru, zone, -delta);
 	list_del(&page->lru);
 
 	return true;
