@@ -187,11 +187,10 @@ static inline void prefetchw_prev_lru_page(struct page *page,
 
 /*
  * From 0 .. 200.  Higher means more swappy.
- * E404: 80 compiled-in default with MGLRU off to keep anon and
- * file reclaim balanced. The sysctl is read-only; userspace
- * cannot change it.
+ * E404: 100 compiled-in default to keep anon and file reclaim
+ * balanced. The sysctl is read-only; userspace cannot change it.
  */
-int vm_swappiness = 80;
+int vm_swappiness = 100;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
