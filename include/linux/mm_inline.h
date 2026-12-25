@@ -4,6 +4,7 @@
 
 #include <linux/huge_mm.h>
 #include <linux/swap.h>
+#include <linux/page_idle.h>
 #include <linux/folio_compat.h>
 
 /**
@@ -494,6 +495,45 @@ static inline void page_inc_lru_refs_fast(struct page *page)
 		}
 		new_flags = old_flags | BIT(PG_referenced);
 	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
+}
+
+/**
+ * page_test_lru_refs - Test if an LRU managed page has been referenced.
+ * @page: The page to test.
+ *
+ * Returns true if the MGLRU refs count is nonzero, or PG_referenced is set,
+ * which is also correct for the non-MGLRU case, or if PG_young is set. Kept
+ * as a separate helper, to avoid splattering the lru_gen_enabled() static
+ * key.
+ */
+static inline bool page_test_lru_refs(struct page *page)
+{
+	if (PageYoung(page))
+		return true;
+#ifdef CONFIG_LRU_GEN
+	if (lru_gen_enabled())
+		return page_lru_refs(page) > 0;
+#endif
+	return PageReferenced(page);
+}
+
+/**
+ * page_clear_lru_refs - Clear the referenced state of an LRU managed page.
+ * @page: The page to clear.
+ *
+ * Reset the MGLRU refs count to zero, or clear PG_referenced, leaving
+ * PG_workingset alone for the non-MGLRU case, and clear PG_young. Kept as
+ * a separate helper just like page_test_lru_refs().
+ */
+static inline void page_clear_lru_refs(struct page *page)
+{
+	TestClearPageYoung(page);
+#ifdef CONFIG_LRU_GEN
+	if (lru_gen_enabled())
+		page_set_lru_refs(page, 0);
+	else
+#endif
+		ClearPageReferenced(page);
 }
 
 static __always_inline void add_page_to_lru_list(struct page *page,
