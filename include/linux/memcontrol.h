@@ -762,9 +762,12 @@ static inline void mod_lruvec_state(struct lruvec *lruvec,
  * Reparenting moves a dying memcg's LRU state to its parent at any
  * time, so anything added to that LRU afterwards would be lost.
  * This helper walks up to the nearest live ancestor while the caller
- * must hold the RCU read lock: reparenting of a memcg that starts
- * dying waits for a grace period, so it cannot race with the caller
- * until the lock is released.
+ * must hold the RCU read lock. Unlike mainline, 4.19's cgroup core
+ * queues css destroy work with plain queue_work(), not queue_rcu_work(),
+ * so css_offline (which does the splice) does NOT wait for an RCU
+ * grace period. The caller must therefore re-check after taking
+ * lru_lock (see lruvec_live_lock_irq()), which serializes it against
+ * the splice that also runs under the same pgdat lru_lock.
  */
 static inline struct lruvec *__lruvec_get_live(struct lruvec *lruvec)
 {
@@ -777,7 +780,13 @@ static inline struct lruvec *__lruvec_get_live(struct lruvec *lruvec)
 	 * Otherwise, the caller keeps the memcg owning @lruvec alive.
 	 */
 	while (unlikely(memcg_is_dying(memcg))) {
-		memcg = parent_mem_cgroup(memcg);
+		/*
+		 * parent_mem_cgroup() returns NULL when memory.parent
+		 * is clear; fall back to the root memcg as in
+		 * mem_cgroup_css_offline() instead of dereferencing
+		 * NULL in mem_cgroup_lruvec().
+		 */
+		memcg = parent_mem_cgroup(memcg) ?: root_mem_cgroup;
 		lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	}
 #endif
@@ -787,14 +796,29 @@ static inline struct lruvec *__lruvec_get_live(struct lruvec *lruvec)
 static inline struct lruvec *lruvec_live_lock_irq(struct lruvec *lruvec)
 {
 #ifdef CONFIG_MEMCG
+	struct lruvec *live;
+	struct pglist_data *pgdat;
+
 	rcu_read_lock();
-	lruvec = __lruvec_get_live(lruvec);
-	spin_lock_irq(&lruvec_pgdat(lruvec)->lru_lock);
+	for (;;) {
+		live = __lruvec_get_live(lruvec);
+		pgdat = lruvec_pgdat(live);
+		spin_lock_irq(&pgdat->lru_lock);
+		/*
+		 * Re-check under lru_lock: the memcg may have started
+		 * dying (and css_offline may have run the splice under
+		 * this same lock) after the unlocked check above. All
+		 * lruvecs of a node share @pgdat, so re-resolve and
+		 * re-check without dropping the lock.
+		 */
+		if (likely(live == __lruvec_get_live(live)))
+			return live;
+		spin_unlock_irq(&pgdat->lru_lock);
+	}
 #else
 	spin_lock_irq(&lruvec_pgdat(lruvec)->lru_lock);
-#endif
-
 	return lruvec;
+#endif
 }
 
 /**
