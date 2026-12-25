@@ -283,28 +283,100 @@ struct zone_reclaim_stat {
 #define MAX_NR_GENS		4U
 
 /*
- * Each generation is divided into multiple tiers. A page accessed N times
- * through file descriptors is in tier order_base_2(N). A page in the first
- * tier (N=0,1) is marked by PG_referenced unless it was faulted in through page
- * tables or read ahead. A page in the last tier (MAX_NR_TIERS-1) is marked by
- * PG_workingset. A page in any other tier (1<N<5) between the first and last
- * is marked by additional bits of LRU_REFS_WIDTH in page->flags.
+ * Each generation is divided into multiple tiers. A page's referenced
+ * count maps to a tier as shown below (with one extra refs bit):
  *
- * In contrast to moving across generations which requires the LRU lock, moving
- * across tiers only involves atomic operations on page->flags and therefore
- * has a negligible cost in the buffered access path. In the eviction path,
- * comparisons of refaulted/(evicted+protected) from the first tier and the rest
- * infer whether pages accessed multiple times through file descriptors are
- * statistically hot and thus worth protecting.
+ * MGLRU (frequency guidance)
+ *  Refs  Tier  |- Refs: observed accesses, capped on promotion.
+ *   0      0   |- Mostly cold pages, readahead, etc. [1]
+ *   1      0   |= LRU_REFS_REFERENCED: Used at least once. [2]
+ * -WORKINGSET-+|- Workingset floor, unless explicitly reset. [3]
+ *   2      1<-+|= LRU_REFS_WORKINGSET: Classical workingset, accessed twice,
+ *              protected. [4]
+ *   3      2   |- LRU_REFS_PROTECTED: Protected workingset, promoted pages
+ *              capped at here. [5]
+ *   4      2   |
+ *   5      3   |- The tier here is MAX_NR_TIERS - 1
+ *   6      3   |
+ *   7      3   |= LRU_REFS_MAX: Promotion candidate. [6]
+ * -PROMOTION->-/
  *
- * MAX_NR_TIERS is set to 4 so that the multi-gen LRU can support twice the
- * number of categories of the active/inactive LRU when keeping track of
- * accesses through file descriptors. This uses MAX_NR_TIERS-2 spare bits in
- * page->flags, masked by LRU_REFS_MASK.
+ * Ideally each tier holds pages of similar access patterns: lower tiers
+ * are less important and evicted faster.  A page's reference count and
+ * tier are capped when it changes generation, preventing it from
+ * dominating the new generation based on old-generation access history.
+ * The generation and refs together represent logical refs: hotness
+ * relative to the aging window. Promotion moves the page forward and
+ * caps refs; gen aging then lowers logical refs even without updating
+ * the stored count.  This avoids a separate full-cache aging walk to
+ * reduce old hotness.
+ *
+ * Refs tracks accesses from two sources: page table (lazily collected
+ * by the page table aging walk or rmap eviction lookup) and file
+ * descriptors (by mark_page_accessed()).  Page table accesses promote
+ * more readily because the accessed bit is sticky (undercounts repeated
+ * accesses), passively collected, and page faults are generally more
+ * important as userspace does not expect a memory access to block on
+ * reclaim.  Both access types increment refs by one; the result is
+ * capped at LRU_REFS_PROTECTED on promotion or deferral, or
+ * LRU_REFS_MAX otherwise.
+ *
+ * 1. Tier is fls(N-1) for N > 1, 0 otherwise.  Pages with zero accesses
+ *    (refs == 0) are generally cold, e.g. readahead pages.
+ *
+ * 2. Pages accessed once stay on tier 0: one-time usage does not
+ *    qualify for tier protection. A second access can advance the page,
+ *    aligning with classical LRU's use-twice threshold.  A page table
+ *    access that brings refs to LRU_REFS_WORKINGSET promotes to the
+ *    latest gen. A file access at that refs count only defers eviction
+ *    from the tail gens of its type.
+ *
+ * 3. Pages accessed at least twice are considered workingset.  This
+ *    mostly aligns with classical LRU: at least one I/O is saved by
+ *    keeping them in memory. Unless explicitly reset, these pages stay
+ *    at or above tier 1 (the workingset floor), so tier 0 stays a clean
+ *    tier for cold cache while tier 1 serves as the fallback line for
+ *    actually reused or historically hot pages.
+ *
+ * 4. Starting from tier 1, PID protection sacrifices lower tiers to
+ *    protect higher tiers by comparing refault rates for long-term
+ *    accuracy, and caps higher refs to LRU_REFS_WORKINGSET.  Rejected
+ *    pages also keep at most that count on putback, allowing further
+ *    accesses to distinguish their hotness again.
+ *
+ * 5. Pages beyond the ordinary workingset tier form new tiers for the
+ *    PID controller to protect differently.  Pages at or above this
+ *    level are capped at LRU_REFS_PROTECTED on promotion or deferral,
+ *    and at LRU_REFS_WORKINGSET under PID protection in the oldest
+ *    generation, where they represent a historical workingset.
+ *
+ * 6. A further cache access at LRU_REFS_MAX advances an older page by
+ *    one generation, with refs capped to LRU_REFS_PROTECTED. Pages
+ *    already in the newest generation just saturate their refs.
+ *
+ * Tiering uses PG_referenced and PG_workingset as the lower two bits,
+ * and the bits masked by LRU_REFS_MASK as the higher bits, so the refs
+ * count ranges from 0 to LRU_REFS_MAX.
+ *
+ * Cold hints can reset refs with page_clear_refs(). Refault restores
+ * its referenced count, capped at LRU_REFS_PROTECTED, which aligns
+ * with promotion.  Fault-driven refaults of previous workingset pages
+ * set PG_active, so they are placed in the latest gen.
+ *
+ * MAX_NR_TIERS is set to 4 so that the multi-gen LRU can support twice
+ * the number of categories of the active/inactive LRU.
  */
 #define MAX_NR_TIERS		4U
 #define LRU_TIER_MIN		0U
 #define LRU_TIER_MAX		(MAX_NR_TIERS - 1)
+
+/* Access source flags for page_inc_lru_refs() */
+#define LRU_REF_MAPPED		0x1U
+#define LRU_REF_EXEC		0x2U
+
+#define LRU_REFS_REFERENCED	0x1
+#define LRU_REFS_WORKINGSET	0x2
+#define LRU_REFS_PROTECTED	0x3
 
 #ifndef __GENERATING_BOUNDS_H
 
@@ -315,28 +387,13 @@ struct page_vma_mapped_walk;
 #define LRU_GEN_MASK		((BIT(LRU_GEN_WIDTH) - 1) << LRU_GEN_PGOFF)
 #define LRU_REFS_MASK		((BIT(LRU_REFS_WIDTH) - 1) << LRU_REFS_PGOFF)
 /*
- * For pages accessed multiple times through file descriptors,
- * page_inc_refs() sets additional bits of LRU_REFS_WIDTH in page->flags
- * after PG_referenced, then PG_workingset after LRU_REFS_WIDTH. After all its
- * bits are set, i.e., LRU_REFS_FLAGS|BIT(PG_workingset), a page is lazily
- * promoted into the second oldest generation in the eviction path. And when
- * page_inc_gen() does that, it clears LRU_REFS_FLAGS so that
- * page_inc_refs() can start over. Note that for this case, LRU_REFS_MASK is
- * only valid when PG_referenced is set.
- *
- * For pages accessed multiple times through page tables, page_update_gen()
- * from a page table walk or lru_gen_set_refs() from a rmap walk sets
- * PG_referenced after the accessed bit is cleared for the first time.
- * Thereafter, those two paths set PG_workingset and promote pages to the
- * youngest generation. Like page_inc_gen(), page_update_gen() also clears
- * PG_referenced. Note that for this case, LRU_REFS_MASK is not used.
- *
- * For both cases above, after PG_workingset is set on a page, it remains
- * until this page is either reclaimed, or "deactivated" by
- * page_clear_refs(). It can be set again if lru_gen_test_recent() returns
- * true upon a refault.
+ * The refs count is encoded with PG_referenced and PG_workingset as
+ * the lower two bits and the LRU_REFS_MASK bits as the higher bits
+ * (see lru_set_refs_flags()). LRU_REFS_FLAGS covers the whole field.
  */
-#define LRU_REFS_FLAGS		(LRU_REFS_MASK | BIT(PG_referenced))
+#define LRU_REFS_FLAGS \
+	(LRU_REFS_MASK | BIT(PG_referenced) | BIT(PG_workingset))
+#define LRU_REFS_MAX		(BIT(LRU_REFS_WIDTH + 2) - 1)
 
 
 enum {
@@ -385,7 +442,7 @@ struct lru_gen_struct {
 	/* the multi-gen LRU lists, lazily sorted on eviction */
 	struct list_head lists[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
 	/* the multi-gen LRU sizes, eventually consistent */
-	long nr_pages[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
+	atomic_long_t nr_pages[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
 	/* the exponential moving average of refaulted */
 	unsigned long avg_refaulted[ANON_AND_FILE][MAX_NR_TIERS];
 	/* the exponential moving average of evicted+protected */

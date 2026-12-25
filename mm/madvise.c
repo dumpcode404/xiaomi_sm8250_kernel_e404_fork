@@ -12,6 +12,7 @@
 #include <linux/mempolicy.h>
 #include <linux/page-isolation.h>
 #include <linux/page_idle.h>
+#include <linux/mm_inline.h>
 #include <linux/userfaultfd_k.h>
 #include <linux/hugetlb.h>
 #include <linux/falloc.h>
@@ -323,6 +324,41 @@ static inline bool can_do_file_pageout(struct vm_area_struct *vma)
 		inode_permission(file_inode(vma->vm_file), MAY_WRITE) == 0;
 }
 
+static void madvise_cold_prep_page(struct page *page)
+{
+	/*
+	 * For the active/inactive LRU, a page demoted out of the active
+	 * list should have PG_workingset so its refault is still accounted
+	 * as a workingset refault, and the referenced bit always needs to
+	 * be cleared even for inactive pages. For MGLRU, MADV_COLD clears
+	 * refs in deactivate_page(); MADV_PAGEOUT handles refs after isolation.
+	 */
+	if (!lru_gen_enabled()) {
+		page_clear_lru_refs(page);
+		if (PageActive(page))
+			page_set_lru_refs(page, LRU_REFS_WORKINGSET);
+	} else {
+		test_and_clear_page_young(page);
+	}
+}
+
+static void madvise_pageout_prep_page(struct page *page)
+{
+	unsigned int refs = page_lru_refs(page);
+
+	/*
+	 * For MGLRU, clear refs below LRU_REFS_WORKINGSET and cap
+	 * the rest at it: MADV suggests the page is cold, so the
+	 * eviction shadow should not record its hotness in the
+	 * high tier counters, but the workingset classification
+	 * is preserved for PSI.
+	 */
+	if (lru_gen_enabled())
+		page_set_lru_refs(page,
+				  refs >= LRU_REFS_WORKINGSET ?
+				  LRU_REFS_WORKINGSET : 0);
+}
+
 static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 				unsigned long addr, unsigned long end,
 				struct mm_walk *walk)
@@ -399,10 +435,10 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 			tlb_remove_pmd_tlb_entry(tlb, pmd, addr);
 		}
 
-		ClearPageReferenced(page);
-		test_and_clear_page_young(page);
+		madvise_cold_prep_page(page);
 		if (pageout) {
 			if (!isolate_lru_page(page)) {
+				madvise_pageout_prep_page(page);
 				if (PageUnevictable(page))
 					putback_lru_page(page);
 				else
@@ -500,16 +536,10 @@ restart:
 			tlb_remove_tlb_entry(tlb, pte, addr);
 		}
 
-		/*
-		 * We are deactivating a page for accelerating reclaiming.
-		 * VM couldn't reclaim the page unless we clear PG_young.
-		 * As a side effect, it makes confuse idle-page tracking
-		 * because they will miss recent referenced history.
-		 */
-		ClearPageReferenced(page);
-		test_and_clear_page_young(page);
+		madvise_cold_prep_page(page);
 		if (pageout) {
 			if (!isolate_lru_page(page)) {
+				madvise_pageout_prep_page(page);
 				if (PageUnevictable(page))
 					putback_lru_page(page);
 				else

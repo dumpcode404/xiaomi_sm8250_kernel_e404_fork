@@ -4831,6 +4831,16 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 		struct mem_cgroup *parent = parent_mem_cgroup(memcg);
 		int nid;
 
+		/*
+		 * parent_mem_cgroup() returns NULL when memcg->memory.parent
+		 * is clear. Reparent to the root memcg instead of passing
+		 * NULL down: get_lruvec(NULL) yields &pgdat->lruvec, whose
+		 * ->pgdat field is never initialized with MEMCG enabled, and
+		 * mem_cgroup_nodeinfo(NULL) dereferences NULL outright.
+		 */
+		if (!parent)
+			parent = root_mem_cgroup;
+
 		for_each_node(nid) {
 			max_lru_gen_memcg(parent, nid);
 			lru_gen_reparent_memcg(memcg, parent, nid);
