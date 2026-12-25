@@ -1628,7 +1628,7 @@ static struct ctl_table vm_table[] = {
 		.procname	= "swappiness",
 		.data		= &vm_swappiness,
 		.maxlen		= sizeof(vm_swappiness),
-		/* E404: read-only, pinned at 80 for MGLRU-off reclaim. */
+		/* E404: read-only, pinned at 100 for MGLRU reclaim. */
 		.mode		= 0444,
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= &zero,

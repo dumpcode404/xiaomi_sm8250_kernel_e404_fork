@@ -384,7 +384,9 @@ void lru_gen_refault(struct page *page, void *shadow)
 					      skip_global_acct);
 		}
 		/* Refault is also promotion; cap refs like inc_refs. */
-		page_set_lru_refs(page, min(refs, LRU_REFS_PROTECTED));
+		page_set_lru_refs(page,
+				  min_t(unsigned int, refs,
+					LRU_REFS_PROTECTED));
 	}
 
 	if (lru_refs_is_workingset(refs))

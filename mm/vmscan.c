@@ -187,11 +187,10 @@ static inline void prefetchw_prev_lru_page(struct page *page,
 
 /*
  * From 0 .. 200.  Higher means more swappy.
- * E404: 80 compiled-in default with MGLRU off to keep anon and
- * file reclaim balanced. The sysctl is read-only; userspace
- * cannot change it.
+ * E404: 100 compiled-in default to keep anon and file reclaim
+ * balanced. The sysctl is read-only; userspace cannot change it.
  */
-int vm_swappiness = 80;
+int vm_swappiness = 100;
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
@@ -1167,7 +1166,7 @@ void page_inc_lru_refs(struct page *page, unsigned int flags)
 			refs = min(refs, LRU_REFS_PROTECTED);
 		}
 out:
-		refs = min(refs, LRU_REFS_MAX);
+		refs = min_t(int, refs, LRU_REFS_MAX);
 		lru_set_refs_flags(&new_flags, refs);
 		if (gen != old_gen)
 			lru_set_gen_flags(&new_flags, gen);
@@ -1232,7 +1231,8 @@ static int page_inc_lru_refs_walk(struct page *page, struct lruvec *lruvec,
 			lru_set_refs_flags(&new_flags, refs);
 		} else {
 			ret = -1;
-			lru_set_refs_flags(&new_flags, min(refs, LRU_REFS_MAX));
+			lru_set_refs_flags(&new_flags,
+					   min_t(int, refs, LRU_REFS_MAX));
 		}
 		if (new_flags == old_flags)
 			break;
@@ -1263,7 +1263,7 @@ static bool page_inc_lru_refs_isolated(struct page *page,
 		old_flags = READ_ONCE(page->flags);
 		new_flags = old_flags;
 		refs = lru_get_refs_flags(old_flags) + 1;
-		refs = min(refs, LRU_REFS_PROTECTED);
+		refs = min_t(unsigned int, refs, LRU_REFS_PROTECTED);
 		lru_set_refs_flags(&new_flags, refs);
 		if (new_flags == old_flags)
 			break;
@@ -4626,9 +4626,9 @@ static bool age_lruvec(struct lruvec *lruvec, struct scan_control *sc,
 }
 
 /* to protect the working set of the last N jiffies
- * E404: default 500 ms, set in init_lru_gen(). The previous
+ * E404: default 1000 ms, set in init_lru_gen(). The previous
  * default of 0 (no working-set protection) was chosen to avoid
- * aging stalls under medium-high pressure; 500 ms was chosen
+ * aging stalls under medium-high pressure; 1000 ms was chosen
  * by the device owner to lower stutter under heavy load while
  * keeping a short working-set guard. Still tunable via
  * /sys/kernel/mm/lru_gen/min_ttl_ms.
@@ -5193,8 +5193,9 @@ retry:
 		 * refs to retain workingset history without carrying a
 		 * high tier into the new gen.
 		 */
-		page_set_lru_refs(page, min(page_lru_refs(page),
-					    LRU_REFS_WORKINGSET));
+		page_set_lru_refs(page,
+				  min_t(unsigned int, page_lru_refs(page),
+					LRU_REFS_WORKINGSET));
 		if (lru_gen_page_seq(lruvec, page, false) == min_seq[type])
 			set_mask_bits(&page->flags, LRU_REFS_FLAGS, BIT(PG_active));
 	}
@@ -6218,7 +6219,7 @@ static int __init init_lru_gen(void)
 {
 	BUILD_BUG_ON(MIN_NR_GENS + 1 >= MAX_NR_GENS);
 	BUILD_BUG_ON(BIT(LRU_GEN_WIDTH) <= MAX_NR_GENS);
-	WRITE_ONCE(lru_gen_min_ttl, msecs_to_jiffies(500));
+	WRITE_ONCE(lru_gen_min_ttl, msecs_to_jiffies(1000));
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
 		pr_err("lru_gen: failed to create sysfs group\n");
 
