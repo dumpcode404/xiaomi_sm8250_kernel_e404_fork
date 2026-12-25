@@ -4540,11 +4540,12 @@ static unsigned long lruvec_evictable_size(struct lruvec *lruvec, int swappiness
 	for_each_evictable_type(type, swappiness) {
 		for (seq = min_seq[type]; seq <= max_seq; seq++) {
 			gen = lru_gen_from_seq(seq);
-			for (zone = 0; zone < MAX_NR_ZONES; zone++)
+			for (zone = 0; zone < MAX_NR_ZONES; zone++) {
 				atomic_long_t *np =
 					&lrugen->nr_pages[gen][type][zone];
 
 				total += max(atomic_long_read(np), 0L);
+			}
 		}
 	}
 

@@ -338,7 +338,7 @@ static void madvise_cold_prep_page(struct page *page)
 		if (PageActive(page))
 			page_set_lru_refs(page, LRU_REFS_WORKINGSET);
 	} else {
-		TestClearPageYoung(page);
+		test_and_clear_page_young(page);
 	}
 }
 

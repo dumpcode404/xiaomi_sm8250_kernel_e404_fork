@@ -222,7 +222,7 @@ static inline unsigned int lru_get_refs_flags(unsigned long flags)
 	return refs;
 }
 
-static inline unsigned int page_lru_refs(struct page *page)
+static inline unsigned int page_lru_refs(const struct page *page)
 {
 	return lru_get_refs_flags(READ_ONCE(page->flags));
 }
@@ -528,7 +528,7 @@ static inline void page_inc_lru_refs_fast(struct page *page)
  */
 static inline bool page_test_lru_refs(struct page *page)
 {
-	if (PageYoung(page))
+	if (page_is_young(page))
 		return true;
 #ifdef CONFIG_LRU_GEN
 	if (lru_gen_enabled())
@@ -547,7 +547,7 @@ static inline bool page_test_lru_refs(struct page *page)
  */
 static inline void page_clear_lru_refs(struct page *page)
 {
-	TestClearPageYoung(page);
+	test_and_clear_page_young(page);
 #ifdef CONFIG_LRU_GEN
 	if (lru_gen_enabled())
 		page_set_lru_refs(page, 0);
