@@ -238,9 +238,10 @@ static inline bool lru_refs_is_workingset(unsigned int refs)
 
 static inline void page_set_lru_refs(struct page *page, unsigned int refs)
 {
-	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
+	unsigned long new_flags, old_flags;
 
 	do {
+		old_flags = READ_ONCE(page->flags);
 		new_flags = old_flags;
 		lru_set_refs_flags(&new_flags, refs);
 		if (new_flags == old_flags)
@@ -504,9 +505,10 @@ static inline bool page_test_workingset(const struct page *page)
  */
 static inline void page_inc_lru_refs_fast(struct page *page)
 {
-	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
+	unsigned long new_flags, old_flags;
 
 	do {
+		old_flags = READ_ONCE(page->flags);
 		if (old_flags & BIT(PG_referenced))
 			break;
 		if (lru_get_gen_flags(old_flags) >= 0 || lru_gen_enabled()) {

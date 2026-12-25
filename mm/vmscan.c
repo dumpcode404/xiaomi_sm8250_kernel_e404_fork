@@ -1122,8 +1122,8 @@ void page_inc_lru_refs(struct page *page, unsigned int flags)
 	struct lruvec *lruvec = NULL;
 
 	type = page_is_file_cache(page);
-	old_flags = READ_ONCE(page->flags);
 	do {
+		old_flags = READ_ONCE(page->flags);
 		new_flags = old_flags;
 		old_gen = lru_get_gen_flags(old_flags);
 		refs = lru_get_refs_flags(old_flags) + 1;
@@ -1203,11 +1203,12 @@ static int page_inc_lru_refs_walk(struct page *page, struct lruvec *lruvec,
 				  unsigned long vm_flags,
 				  int *new_gen, int *type)
 {
-	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
+	unsigned long new_flags, old_flags;
 	int refs, gen, max_gen, ret;
 	unsigned long max_seq;
 
 	do {
+		old_flags = READ_ONCE(page->flags);
 		max_seq = READ_ONCE(lruvec->lrugen.max_seq);
 		max_gen = lru_gen_from_seq(max_seq);
 		gen = lru_get_gen_flags(old_flags);
@@ -1255,10 +1256,11 @@ static int page_inc_lru_refs_walk(struct page *page, struct lruvec *lruvec,
 static bool page_inc_lru_refs_isolated(struct page *page,
 				       unsigned long vm_flags)
 {
-	unsigned long new_flags, old_flags = READ_ONCE(page->flags);
+	unsigned long new_flags, old_flags;
 	unsigned int refs;
 
 	do {
+		old_flags = READ_ONCE(page->flags);
 		new_flags = old_flags;
 		refs = lru_get_refs_flags(old_flags) + 1;
 		refs = min(refs, LRU_REFS_PROTECTED);
