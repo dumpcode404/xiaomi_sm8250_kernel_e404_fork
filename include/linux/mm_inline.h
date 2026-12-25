@@ -428,6 +428,21 @@ static inline void page_migrate_lru_refs(struct page *new, const struct page *ol
 	page_set_lru_refs(new, page_lru_refs(old));
 }
 
+/**
+ * page_test_workingset - Test if a page is in the workingset.
+ * @page: the page
+ *
+ * A page is workingset when its LRU refs count reaches
+ * LRU_REFS_WORKINGSET. Under the classical LRU flag encoding,
+ * this is just testing the PG_workingset bit.
+ *
+ * Return: true if the page is workingset.
+ */
+static inline bool page_test_workingset(const struct page *page)
+{
+	return lru_refs_is_workingset(page_lru_refs(page));
+}
+
 #else
 
 static inline bool lru_gen_enabled(void)
@@ -467,6 +482,11 @@ static inline void page_migrate_lru_refs(struct page *new, const struct page *ol
 		SetPageReferenced(new);
 	if (test_bit(PG_workingset, &old->flags))
 		SetPageWorkingset(new);
+}
+
+static inline bool page_test_workingset(const struct page *page)
+{
+	return PageWorkingset(page);
 }
 
 #endif /* CONFIG_LRU_GEN */
