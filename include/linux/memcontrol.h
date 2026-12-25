@@ -418,7 +418,10 @@ out:
 	return lruvec;
 }
 
-struct lruvec *mem_cgroup_page_lruvec(struct page *, struct pglist_data *);
+struct lruvec *mem_cgroup_page_lruvec(struct page *page,
+				      struct pglist_data *pgdat);
+struct lruvec *mem_cgroup_page_lruvec_live(struct page *page,
+					   struct pglist_data *pgdat);
 
 bool task_in_mem_cgroup(struct task_struct *task, struct mem_cgroup *memcg);
 struct mem_cgroup *mem_cgroup_from_task(struct task_struct *p);
@@ -1075,6 +1078,12 @@ static inline struct lruvec *mem_cgroup_lruvec(struct pglist_data *pgdat,
 
 static inline struct lruvec *mem_cgroup_page_lruvec(struct page *page,
 						    struct pglist_data *pgdat)
+{
+	return &pgdat->lruvec;
+}
+
+static inline struct lruvec *
+mem_cgroup_page_lruvec_live(struct page *page, struct pglist_data *pgdat)
 {
 	return &pgdat->lruvec;
 }

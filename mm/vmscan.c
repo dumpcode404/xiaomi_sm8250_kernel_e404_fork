@@ -2165,7 +2165,8 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list,
 			continue;
 		}
 
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		/* Add side after isolation: gen flags already cleared. */
+		lruvec = mem_cgroup_page_lruvec_live(page, pgdat);
 
 		SetPageLRU(page);
 		/*
@@ -2236,7 +2237,8 @@ putback_inactive_pages_tail(struct lruvec *lruvec, struct list_head *page_list)
 			continue;
 		}
 
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		/* Add side after isolation: gen flags already cleared. */
+		lruvec = mem_cgroup_page_lruvec_live(page, pgdat);
 
 		SetPageLRU(page);
 		add_folio_to_lru_list_tail(page_folio(page), lruvec);
@@ -2421,7 +2423,8 @@ static unsigned move_active_pages_to_lru(struct lruvec *lruvec,
 
 	while (!list_empty(list)) {
 		page = lru_to_page(list);
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		/* Add side after isolation: gen flags already cleared. */
+		lruvec = mem_cgroup_page_lruvec_live(page, pgdat);
 
 		VM_BUG_ON_PAGE(PageLRU(page), page);
 		list_del(&page->lru);
