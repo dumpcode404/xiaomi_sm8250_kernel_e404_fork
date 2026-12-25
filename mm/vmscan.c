@@ -1167,7 +1167,7 @@ void page_inc_lru_refs(struct page *page, unsigned int flags)
 			refs = min(refs, LRU_REFS_PROTECTED);
 		}
 out:
-		refs = min(refs, LRU_REFS_MAX);
+		refs = min_t(int, refs, LRU_REFS_MAX);
 		lru_set_refs_flags(&new_flags, refs);
 		if (gen != old_gen)
 			lru_set_gen_flags(&new_flags, gen);
@@ -1232,7 +1232,8 @@ static int page_inc_lru_refs_walk(struct page *page, struct lruvec *lruvec,
 			lru_set_refs_flags(&new_flags, refs);
 		} else {
 			ret = -1;
-			lru_set_refs_flags(&new_flags, min(refs, LRU_REFS_MAX));
+			lru_set_refs_flags(&new_flags,
+					   min_t(int, refs, LRU_REFS_MAX));
 		}
 		if (new_flags == old_flags)
 			break;
@@ -1263,7 +1264,7 @@ static bool page_inc_lru_refs_isolated(struct page *page,
 		old_flags = READ_ONCE(page->flags);
 		new_flags = old_flags;
 		refs = lru_get_refs_flags(old_flags) + 1;
-		refs = min(refs, LRU_REFS_PROTECTED);
+		refs = min_t(unsigned int, refs, LRU_REFS_PROTECTED);
 		lru_set_refs_flags(&new_flags, refs);
 		if (new_flags == old_flags)
 			break;
@@ -5193,8 +5194,9 @@ retry:
 		 * refs to retain workingset history without carrying a
 		 * high tier into the new gen.
 		 */
-		page_set_lru_refs(page, min(page_lru_refs(page),
-					    LRU_REFS_WORKINGSET));
+		page_set_lru_refs(page,
+				  min_t(unsigned int, page_lru_refs(page),
+					LRU_REFS_WORKINGSET));
 		if (lru_gen_page_seq(lruvec, page, false) == min_seq[type])
 			set_mask_bits(&page->flags, LRU_REFS_FLAGS, BIT(PG_active));
 	}
