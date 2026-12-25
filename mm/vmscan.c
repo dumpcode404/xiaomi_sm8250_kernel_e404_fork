@@ -4382,12 +4382,20 @@ next:
 	}
 }
 
+/*
+ * @max_restarts: maximum number of inc_min_seq() yield/retry rounds. Zero
+ * means unlimited (normal aging callers retry until max_seq is advanced,
+ * matching upstream). The memcg reparenting nowalk path passes a bound so
+ * css_offline() cannot spin under cgroup_mutex if inc_min_seq() keeps
+ * failing (e.g. the oldest generation is continuously refilled).
+ */
 static bool inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
-			int swappiness)
+			int swappiness, int max_restarts)
 {
 	bool success = true;
 	int prev, next;
 	int type, zone;
+	int restarts = 0;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 restart:
@@ -4416,6 +4424,11 @@ restart:
 
 		if (inc_min_seq(lruvec, type, swappiness))
 			continue;
+
+		if (max_restarts && ++restarts > max_restarts) {
+			success = false;
+			goto unlock;
+		}
 
 		spin_unlock_irq(&pgdat->lru_lock);
 		cond_resched();
@@ -4526,7 +4539,7 @@ done:
 		/* Port of gustarmartins 0ebee38: only wake flushers if this
 		 * caller actually advanced max_seq (no concurrent advancer).
 		 */
-		success = inc_max_seq(lruvec, max_seq, swappiness);
+		success = inc_max_seq(lruvec, max_seq, swappiness, 0);
 		if (success)
 			wakeup_flusher_threads(WB_REASON_VMSCAN);
 	}
@@ -6082,8 +6095,14 @@ static void try_to_inc_max_seq_nowalk(struct mem_cgroup *memcg,
 	}
 	spin_unlock(&mm_list->lock);
 
+	/*
+	 * css_offline() runs this under cgroup_mutex, so bound the
+	 * internal inc_min_seq() retry loop: if aging progress stalls,
+	 * splice is still safe with a not-yet-maxed parent (see
+	 * max_lru_gen_memcg()).
+	 */
 	if (success)
-		inc_max_seq(lruvec, max_seq, swappiness);
+		inc_max_seq(lruvec, max_seq, swappiness, 2 * MAX_NR_GENS);
 }
 
 void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)
