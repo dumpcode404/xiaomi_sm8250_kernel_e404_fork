@@ -4836,7 +4836,17 @@ static void reparent_lruvec_state_local(struct mem_cgroup *memcg,
 					struct mem_cgroup *parent, int nid)
 {
 	struct mem_cgroup_per_node *pn = mem_cgroup_nodeinfo(memcg, nid);
+	struct mem_cgroup_per_node *parent_pn =
+		mem_cgroup_nodeinfo(parent, nid);
 	int cpu;
+
+	/*
+	 * Audit F4: both per-node infos can be NULL for a node onlined after
+	 * the memcg was created (mem_cgroup_nodeinfo() does not guard).
+	 * drain_lruvec_stat_cpu() dereferences @pn, so bail out before it.
+	 */
+	if (!pn || !parent_pn)
+		return;
 
 	for_each_possible_cpu(cpu)
 		smp_call_function_single(cpu, drain_lruvec_stat_cpu, pn, 1);

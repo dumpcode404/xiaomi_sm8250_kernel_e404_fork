@@ -3117,6 +3117,23 @@ static struct lruvec *get_lruvec(struct mem_cgroup *memcg, int nid)
 	return pgdat ? &pgdat->lruvec : NULL;
 }
 
+/*
+ * Reparenting variant of get_lruvec() for nodes that may have been onlined
+ * after the memcg was created: nodeinfo[nid] can be NULL, and the hot-added
+ * node lruvec is then the right fallback (no per-memcg state exists on it
+ * yet, so there is nothing to reparent). Audit F4.
+ */
+static struct lruvec *get_reparent_lruvec(struct mem_cgroup *memcg, int nid)
+{
+	struct pglist_data *pgdat = NODE_DATA(nid);
+
+#ifdef CONFIG_MEMCG
+	if (memcg && memcg->nodeinfo[nid])
+		return get_lruvec(memcg, nid);
+#endif
+	return pgdat ? &pgdat->lruvec : NULL;
+}
+
 
 static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 {
@@ -6107,8 +6124,11 @@ static void try_to_inc_max_seq_nowalk(struct mem_cgroup *memcg,
 
 void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)
 {
-	struct lruvec *lruvec = get_lruvec(memcg, nid);
+	struct lruvec *lruvec = get_reparent_lruvec(memcg, nid);
 	int type;
+
+	if (!lruvec)
+		return;
 
 	for (type = 0; type < ANON_AND_FILE; type++) {
 		int attempts = 0;
@@ -6188,8 +6208,12 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
 	int type, zid;
 	enum lru_list lru;
 
-	child_lruvec = get_lruvec(memcg, nid);
-	parent_lruvec = get_lruvec(parent, nid);
+	child_lruvec = get_reparent_lruvec(memcg, nid);
+	parent_lruvec = get_reparent_lruvec(parent, nid);
+
+	/* Audit F4: nodeinfo[nid] may be NULL on a hot-added node. */
+	if (!child_lruvec || !parent_lruvec)
+		return;
 
 	/*
 	 * lruvec->pgdat is initialized lazily (see mem_cgroup_page_lruvec()
