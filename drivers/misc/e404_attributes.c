@@ -2,11 +2,6 @@
 
 #include <linux/e404_attributes.h>
 
-#ifdef CONFIG_E404_EFFCPU_DEFAULT
-int early_effcpu = 1;
-#else
-int early_effcpu = 0;
-#endif
 #ifdef CONFIG_E404_MIUI_DTBO_DEFAULT
 int early_rom_type = 2;
 #else
@@ -24,7 +19,6 @@ int early_batt_profile = 1;
 #endif
 
 struct e404_attributes e404_data = {
-    .effcpu                     = 0,
     .rom_type                   = 1,
     .dtbo_type                  = 0,
     .batt_profile               = 1,
@@ -54,11 +48,7 @@ static int __init parse_e404_args(char *str)
 
         pr_alert("E404: Parsing flag: %s\n", arg);
 
-        if (strcmp(arg, "dtb_effcpu") == 0)
-            early_effcpu = 1;
-        else if (strcmp(arg, "dtb_def") == 0)
-            early_effcpu = 0;
-        else if (strcmp(arg, "rom_oem") == 0)
+        if (strcmp(arg, "rom_oem") == 0)
             early_rom_type = 2;
         else if (strcmp(arg, "rom_aosp") == 0)
             early_rom_type = 1;
@@ -107,7 +97,6 @@ static ssize_t name##_store(struct kobject *kobj, struct kobj_attribute *attr, c
 } \
 static struct kobj_attribute name##_attr = __ATTR(name, 0664, name##_show, name##_store);
 
-E404_ATTR_RO(effcpu);
 E404_ATTR_RO(rom_type);
 E404_ATTR_RO(dtbo_type);
 E404_ATTR_RO(batt_profile);
@@ -137,7 +126,6 @@ static struct attribute_group e404_group = {
 };
 
 static struct attribute *e404_prop_attrs[] = {
-    &effcpu_attr.attr,
     &rom_type_attr.attr,
     &dtbo_type_attr.attr,
     &batt_profile_attr.attr,
@@ -161,7 +149,6 @@ static struct attribute_group e404_prop_group = {
 };
 
 static void e404_parse_attributes(void) {
-    e404_data.effcpu      = early_effcpu;
     e404_data.rom_type    = early_rom_type;
     e404_data.dtbo_type   = early_dtbo_type;
     e404_data.batt_profile = early_batt_profile;

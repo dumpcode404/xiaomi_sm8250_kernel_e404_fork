@@ -84,11 +84,6 @@ config E404_MIUI_DTBO_DEFAULT
 	default n
 	depends on E404_ATTRIBUTES
 
-config E404_EFFCPU_DEFAULT
-	bool "Set efficient cpu frequency as default"
-	depends on E404_ATTRIBUTES
-	default n
-
 config E404_ALIOTH_5K_BATT_DEFAULT
 	bool "Set 5000 mAh battery profile for alioth as default"
 	depends on E404_ATTRIBUTES
