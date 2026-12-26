@@ -18,6 +18,14 @@ on:
         options:
           - default
           - oplus
+      selinux_spoof:
+        description: "SELinux enforcing spoof extra feature (merge vendor/selinux_spoof.config; requires a kernel_branch carrying CONFIG_SELINUX_SPOOF, e.g. stable-beta/stable-beta-oplus)"
+        required: false
+        default: "off"
+        type: choice
+        options:
+          - "off"
+          - "on"
 
 jobs:
   build:
@@ -131,6 +139,7 @@ jobs:
         working-directory: kernel
         env:
           VARIANT: ${{ github.event.inputs.variant }}
+          SELINUX_SPOOF: ${{ github.event.inputs.selinux_spoof }}
         run: |
           export ARCH=arm64
           export SUBARCH=arm64
@@ -138,6 +147,9 @@ jobs:
           CONFIGS="vendor/munch_defconfig"
           if [ "$VARIANT" = "oplus" ]; then
             CONFIGS="$CONFIGS vendor/oplus.config"
+          fi
+          if [ "$SELINUX_SPOOF" = "on" ]; then
+            CONFIGS="$CONFIGS vendor/selinux_spoof.config"
           fi
           make O=out $CONFIGS
 
@@ -154,6 +166,7 @@ jobs:
         working-directory: kernel
         env:
           VARIANT: ${{ github.event.inputs.variant }}
+          SELINUX_SPOOF: ${{ github.event.inputs.selinux_spoof }}
         run: |
           set -euo pipefail
 
@@ -188,6 +201,22 @@ jobs:
               fi
             done
             echo "standard variant verified: no OPLUS symbol or object"
+          fi
+
+          # SELinux spoof extra feature: on for the oplus variant (default y if
+          # OPLUS_PORT) or when explicitly selected; must be off otherwise.
+          if [ "$VARIANT" = "oplus" ] || [ "$SELINUX_SPOOF" = "on" ]; then
+            if ! grep -q '^CONFIG_SELINUX_SPOOF=y$' out/.config; then
+              echo "::error::selinux_spoof expected on: CONFIG_SELINUX_SPOOF is not =y in out/.config"
+              exit 1
+            fi
+            echo "selinux spoof verified: CONFIG_SELINUX_SPOOF=y"
+          else
+            if grep -q '^CONFIG_SELINUX_SPOOF=y$' out/.config; then
+              echo "::error::selinux_spoof must be off for this build: CONFIG_SELINUX_SPOOF=y in out/.config"
+              exit 1
+            fi
+            echo "selinux spoof verified: off"
           fi
 
           test -s out/vmlinux
