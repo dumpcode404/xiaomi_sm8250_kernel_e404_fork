@@ -224,7 +224,7 @@ jobs:
         run: |
           # dumpcode404 fork, pinned: branch oplus = kvsnr113 main + OPLUS Port support (OPLUS_BUILD guard)
           git clone https://github.com/dumpcode404/AnyKernel3.git AnyKernel3
-          git -C AnyKernel3 checkout --detach 324cc379701bd28281317ebdef203fe21acb9939
+          git -C AnyKernel3 checkout --detach 59db028671c116947a21563fcd1e7602e926a4b7
 
       - name: Package Kernel
         env:
