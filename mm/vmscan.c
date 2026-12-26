@@ -6206,7 +6206,6 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
 	struct lruvec *child_lruvec, *parent_lruvec;
 	struct pglist_data *pgdat = NODE_DATA(nid);
 	int type, zid;
-	enum lru_list lru;
 
 	child_lruvec = get_reparent_lruvec(memcg, nid);
 	parent_lruvec = get_reparent_lruvec(parent, nid);
@@ -6239,24 +6238,20 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
 			__lru_gen_reparent_memcg(child_lruvec, parent_lruvec, zid, type);
 	}
 
-	for_each_lru(lru) {
-		for (zid = 0; zid < MAX_NR_ZONES; zid++) {
-			struct zone *zone = &pgdat->node_zones[zid];
-			unsigned long size;
-
-			if (!managed_zone(zone))
-				continue;
-
-			size = mem_cgroup_get_zone_lru_size(child_lruvec, lru, zid);
-			if (!size)
-				continue;
-
-			/* Move the accounting, do not duplicate it. */
-			mem_cgroup_update_lru_size(parent_lruvec, lru, zid, size);
-			mem_cgroup_update_lru_size(child_lruvec, lru, zid, -(long)size);
-		}
-	}
-
+	/*
+	 * Audit F5: do not touch the per-zone lru_zone_size accounting here.
+	 * In 4.19 that array is only maintained by the legacy LRU paths
+	 * (update_lru_size()), never by lru_gen_add_page(), so on a
+	 * MGLRU-enabled build it is zero for gen-managed pages and this
+	 * loop would be a no-op at best. On mixed/transitional state
+	 * (legacy pages charged while MGLRU was off, or unevictable
+	 * pages) it would move the count to the parent while the pages
+	 * themselves stay on the child's legacy list, and the child's
+	 * later del would go negative, tripping WARN_ON_ONCE in
+	 * mem_cgroup_get_zone_lru_size(). Compatibility LRU sizes for
+	 * the active/inactive view are adjusted by the per-generation
+	 * __update_lru_size() calls in __lru_gen_reparent_memcg().
+	 */
 	spin_unlock_irq(&pgdat->lru_lock);
 }
 #endif
