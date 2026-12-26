@@ -2165,7 +2165,8 @@ putback_inactive_pages(struct lruvec *lruvec, struct list_head *page_list,
 			continue;
 		}
 
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		/* Add side after isolation: gen flags already cleared. */
+		lruvec = mem_cgroup_page_lruvec_live(page, pgdat);
 
 		SetPageLRU(page);
 		/*
@@ -2236,7 +2237,8 @@ putback_inactive_pages_tail(struct lruvec *lruvec, struct list_head *page_list)
 			continue;
 		}
 
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		/* Add side after isolation: gen flags already cleared. */
+		lruvec = mem_cgroup_page_lruvec_live(page, pgdat);
 
 		SetPageLRU(page);
 		add_folio_to_lru_list_tail(page_folio(page), lruvec);
@@ -2421,7 +2423,8 @@ static unsigned move_active_pages_to_lru(struct lruvec *lruvec,
 
 	while (!list_empty(list)) {
 		page = lru_to_page(list);
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
+		/* Add side after isolation: gen flags already cleared. */
+		lruvec = mem_cgroup_page_lruvec_live(page, pgdat);
 
 		VM_BUG_ON_PAGE(PageLRU(page), page);
 		list_del(&page->lru);
@@ -3111,6 +3114,23 @@ static struct lruvec *get_lruvec(struct mem_cgroup *memcg, int nid)
 #endif
 	VM_WARN_ON_ONCE(!mem_cgroup_disabled());
 
+	return pgdat ? &pgdat->lruvec : NULL;
+}
+
+/*
+ * Reparenting variant of get_lruvec() for nodes that may have been onlined
+ * after the memcg was created: nodeinfo[nid] can be NULL, and the hot-added
+ * node lruvec is then the right fallback (no per-memcg state exists on it
+ * yet, so there is nothing to reparent). Audit F4.
+ */
+static struct lruvec *get_reparent_lruvec(struct mem_cgroup *memcg, int nid)
+{
+	struct pglist_data *pgdat = NODE_DATA(nid);
+
+#ifdef CONFIG_MEMCG
+	if (memcg && memcg->nodeinfo[nid])
+		return get_lruvec(memcg, nid);
+#endif
 	return pgdat ? &pgdat->lruvec : NULL;
 }
 
@@ -4379,12 +4399,20 @@ next:
 	}
 }
 
+/*
+ * @max_restarts: maximum number of inc_min_seq() yield/retry rounds. Zero
+ * means unlimited (normal aging callers retry until max_seq is advanced,
+ * matching upstream). The memcg reparenting nowalk path passes a bound so
+ * css_offline() cannot spin under cgroup_mutex if inc_min_seq() keeps
+ * failing (e.g. the oldest generation is continuously refilled).
+ */
 static bool inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
-			int swappiness)
+			int swappiness, int max_restarts)
 {
 	bool success = true;
 	int prev, next;
 	int type, zone;
+	int restarts = 0;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 restart:
@@ -4413,6 +4441,11 @@ restart:
 
 		if (inc_min_seq(lruvec, type, swappiness))
 			continue;
+
+		if (max_restarts && ++restarts > max_restarts) {
+			success = false;
+			goto unlock;
+		}
 
 		spin_unlock_irq(&pgdat->lru_lock);
 		cond_resched();
@@ -4523,7 +4556,7 @@ done:
 		/* Port of gustarmartins 0ebee38: only wake flushers if this
 		 * caller actually advanced max_seq (no concurrent advancer).
 		 */
-		success = inc_max_seq(lruvec, max_seq, swappiness);
+		success = inc_max_seq(lruvec, max_seq, swappiness, 0);
 		if (success)
 			wakeup_flusher_threads(WB_REASON_VMSCAN);
 	}
@@ -6079,14 +6112,23 @@ static void try_to_inc_max_seq_nowalk(struct mem_cgroup *memcg,
 	}
 	spin_unlock(&mm_list->lock);
 
+	/*
+	 * css_offline() runs this under cgroup_mutex, so bound the
+	 * internal inc_min_seq() retry loop: if aging progress stalls,
+	 * splice is still safe with a not-yet-maxed parent (see
+	 * max_lru_gen_memcg()).
+	 */
 	if (success)
-		inc_max_seq(lruvec, max_seq, swappiness);
+		inc_max_seq(lruvec, max_seq, swappiness, 2 * MAX_NR_GENS);
 }
 
 void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)
 {
-	struct lruvec *lruvec = get_lruvec(memcg, nid);
+	struct lruvec *lruvec = get_reparent_lruvec(memcg, nid);
 	int type;
+
+	if (!lruvec)
+		return;
 
 	for (type = 0; type < ANON_AND_FILE; type++) {
 		int attempts = 0;
@@ -6164,10 +6206,13 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
 	struct lruvec *child_lruvec, *parent_lruvec;
 	struct pglist_data *pgdat = NODE_DATA(nid);
 	int type, zid;
-	enum lru_list lru;
 
-	child_lruvec = get_lruvec(memcg, nid);
-	parent_lruvec = get_lruvec(parent, nid);
+	child_lruvec = get_reparent_lruvec(memcg, nid);
+	parent_lruvec = get_reparent_lruvec(parent, nid);
+
+	/* Audit F4: nodeinfo[nid] may be NULL on a hot-added node. */
+	if (!child_lruvec || !parent_lruvec)
+		return;
 
 	/*
 	 * lruvec->pgdat is initialized lazily (see mem_cgroup_page_lruvec()
@@ -6193,24 +6238,20 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
 			__lru_gen_reparent_memcg(child_lruvec, parent_lruvec, zid, type);
 	}
 
-	for_each_lru(lru) {
-		for (zid = 0; zid < MAX_NR_ZONES; zid++) {
-			struct zone *zone = &pgdat->node_zones[zid];
-			unsigned long size;
-
-			if (!managed_zone(zone))
-				continue;
-
-			size = mem_cgroup_get_zone_lru_size(child_lruvec, lru, zid);
-			if (!size)
-				continue;
-
-			/* Move the accounting, do not duplicate it. */
-			mem_cgroup_update_lru_size(parent_lruvec, lru, zid, size);
-			mem_cgroup_update_lru_size(child_lruvec, lru, zid, -(long)size);
-		}
-	}
-
+	/*
+	 * Audit F5: do not touch the per-zone lru_zone_size accounting here.
+	 * In 4.19 that array is only maintained by the legacy LRU paths
+	 * (update_lru_size()), never by lru_gen_add_page(), so on a
+	 * MGLRU-enabled build it is zero for gen-managed pages and this
+	 * loop would be a no-op at best. On mixed/transitional state
+	 * (legacy pages charged while MGLRU was off, or unevictable
+	 * pages) it would move the count to the parent while the pages
+	 * themselves stay on the child's legacy list, and the child's
+	 * later del would go negative, tripping WARN_ON_ONCE in
+	 * mem_cgroup_get_zone_lru_size(). Compatibility LRU sizes for
+	 * the active/inactive view are adjusted by the per-generation
+	 * __update_lru_size() calls in __lru_gen_reparent_memcg().
+	 */
 	spin_unlock_irq(&pgdat->lru_lock);
 }
 #endif

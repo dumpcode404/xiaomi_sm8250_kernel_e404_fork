@@ -943,6 +943,16 @@ static void __pagevec_lru_add_fn(struct page *page, struct lruvec *lruvec,
 {
 	int was_unevictable = TestClearPageUnevictable(page);
 
+	/*
+	 * E404 (audit F1): add-side re-resolve. Pages reach here via
+	 * putback after isolation cleared their gen flags, so the
+	 * gen-gated resolution in pagevec_lru_move_fn() cannot see
+	 * that their memcg died and its lists were spliced to the
+	 * live ancestor. Adding to the dying memcg would strand the
+	 * page there while the ancestor counts it.
+	 */
+	lruvec = mem_cgroup_page_lruvec_live(page, lruvec_pgdat(lruvec));
+
 	VM_BUG_ON_PAGE(PageLRU(page), page);
 
 	SetPageLRU(page);
