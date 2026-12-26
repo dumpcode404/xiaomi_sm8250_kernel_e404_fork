@@ -147,24 +147,11 @@ static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
 	ssize_t length;
 	bool hide = false;
 
-	if (sel_spoof_enabled()) {
-		kuid_t uid = current_uid();
-		u32 sid;
-		char *context = NULL;
-		u32 context_len = 0;
-
-		if (from_kuid(&init_user_ns, uid) >= 10000)
-			hide = true;
-		sid = current_sid();
-		if (!security_sid_to_context(fsi->state, sid, &context,
-					     &context_len) && context) {
-			if (strstr(context, "gmscore_app") ||
-			    strstr(context, "gmscore") ||
-			    strstr(context, "gms_app"))
-				hide = true;
-			kfree(context);
-		}
-	}
+	/* Spoof for every reader (apps, GMS and root alike): the whole
+	 * point of the flash-time toggle is that nothing in userspace
+	 * should observe (or change) the real permissive state. */
+	if (sel_spoof_enabled())
+		hide = true;
 
 	length = scnprintf(tmpbuf, TMPBUFLEN, "%d",
 			   hide ? 1 : enforcing_enabled(fsi->state));
@@ -263,7 +250,12 @@ static const struct file_operations sel_handle_unknown_ops = {
 static int sel_open_handle_status(struct inode *inode, struct file *filp)
 {
 	struct selinux_fs_info *fsi = file_inode(filp)->i_sb->s_fs_info;
-	struct page    *status = selinux_kernel_status_page(fsi->state);
+	struct page    *status;
+
+	if (sel_spoof_enabled())
+		status = selinux_kernel_spoof_status_page(fsi->state);
+	else
+		status = selinux_kernel_status_page(fsi->state);
 
 	if (!status)
 		return -ENOMEM;
