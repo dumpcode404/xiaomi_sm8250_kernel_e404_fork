@@ -157,17 +157,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          # OPLUS variant: all three symbols must be =y AND all three objects must have been built.
+          # OPLUS variant: the Oplus symbols must be =y AND their objects must have been built.
           # (A =y OPLUS_PORT alone is not enough: that once passed while two objects were missing.)
           if [ "$VARIANT" = "oplus" ]; then
             fail=0
-            for sym in CONFIG_OPLUS_PORT CONFIG_OPLUS_OPROJECT CONFIG_OPLUS_STUB_NODES; do
+            for sym in CONFIG_OPLUS_PORT CONFIG_OPLUS_OPROJECT CONFIG_OPLUS_STUB_NODES CONFIG_OPLUS_NANDSWAP CONFIG_OPLUS_NWPOWER CONFIG_OPLUS_HANS; do
               if ! grep -q "^${sym}=y$" out/.config; then
                 echo "::error::variant=oplus: ${sym} is not =y in out/.config"
                 fail=1
               fi
             done
-            for obj in oplus_project.o oemports10t.o oplus_stub_nodes.o; do
+            for obj in oplus_project.o oemports10t.o oplus_stub_nodes.o nandswap_core.o oplus_nwpower.o oplus_ipv6_rto.o oplus_hans.o; do
               if [ ! -s "out/drivers/oplus/${obj}" ]; then
                 echo "::error::variant=oplus: out/drivers/oplus/${obj} is missing or empty"
                 fail=1
@@ -175,13 +175,13 @@ jobs:
             done
             if [ "$fail" -ne 0 ]; then exit 1; fi
             ls -l out/drivers/oplus/*.o
-            echo "oplus variant verified: 3 symbols =y and 3 objects built"
+            echo "oplus variant verified: Oplus symbols =y and objects built"
           else
-            if grep -qE '^CONFIG_OPLUS_(PORT|OPROJECT|STUB_NODES)=y$' out/.config; then
+            if grep -qE '^CONFIG_OPLUS_[A-Z_]+=y$' out/.config; then
               echo "::error::standard variant must not enable any CONFIG_OPLUS_* symbol"
               exit 1
             fi
-            for obj in oplus_project.o oemports10t.o oplus_stub_nodes.o; do
+            for obj in oplus_project.o oemports10t.o oplus_stub_nodes.o nandswap_core.o oplus_nwpower.o oplus_ipv6_rto.o oplus_hans.o oplus_wakelock_profiler.o oplus_subsys_sleep_monitor.o; do
               if [ -e "out/drivers/oplus/${obj}" ]; then
                 echo "::error::standard variant must not build out/drivers/oplus/${obj}"
                 exit 1
@@ -224,7 +224,7 @@ jobs:
         run: |
           # dumpcode404 fork, pinned: branch oplus = kvsnr113 main + OPLUS Port support (OPLUS_BUILD guard)
           git clone https://github.com/dumpcode404/AnyKernel3.git AnyKernel3
-          git -C AnyKernel3 checkout --detach 36dc1f9f1165bdb0a0fb5ac68983e313952efcd7
+          git -C AnyKernel3 checkout --detach 324cc379701bd28281317ebdef203fe21acb9939
 
       - name: Package Kernel
         env:
