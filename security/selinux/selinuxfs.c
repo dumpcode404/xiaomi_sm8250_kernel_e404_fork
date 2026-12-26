@@ -31,6 +31,8 @@
 #include <linux/uaccess.h>
 #include <linux/kobject.h>
 #include <linux/ctype.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
 
 #ifdef CONFIG_E404_ATTRIBUTES
 #include <linux/e404_attributes.h>
@@ -123,38 +125,49 @@ static void selinux_fs_info_free(struct super_block *sb)
 #define SEL_INO_MASK			0x00ffffff
 
 #define TMPBUFLEN	12
+
+/* Runtime gate for the enforcing spoof: flash-time e404_args token wins,
+ * otherwise the compiled-in CONFIG_SELINUX_SPOOF default applies. */
+static inline bool sel_spoof_enabled(void)
+{
+#ifdef CONFIG_E404_ATTRIBUTES
+	return early_selinux_spoof;
+#elif defined(CONFIG_SELINUX_SPOOF)
+	return true;
+#else
+	return false;
+#endif
+}
+
 static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
 				size_t count, loff_t *ppos)
 {
 	struct selinux_fs_info *fsi = file_inode(filp)->i_sb->s_fs_info;
 	char tmpbuf[TMPBUFLEN];
 	ssize_t length;
-#ifdef CONFIG_SELINUX_SPOOF
 	bool hide = false;
-	kuid_t uid = current_uid();
-	u32 sid;
-	char *context = NULL;
-	u32 context_len = 0;
 
-	if (from_kuid(&init_user_ns, uid) >= 10000)
-		hide = true;
-	sid = current_sid();
-	if (!security_sid_to_context(fsi->state, sid, &context,
-				     &context_len) && context) {
-		if (strstr(context, "gmscore_app") ||
-		    strstr(context, "gmscore") ||
-		    strstr(context, "gms_app"))
+	if (sel_spoof_enabled()) {
+		kuid_t uid = current_uid();
+		u32 sid;
+		char *context = NULL;
+		u32 context_len = 0;
+
+		if (from_kuid(&init_user_ns, uid) >= 10000)
 			hide = true;
-		kfree(context);
+		sid = current_sid();
+		if (!security_sid_to_context(fsi->state, sid, &context,
+					     &context_len) && context) {
+			if (strstr(context, "gmscore_app") ||
+			    strstr(context, "gmscore") ||
+			    strstr(context, "gms_app"))
+				hide = true;
+			kfree(context);
+		}
 	}
 
 	length = scnprintf(tmpbuf, TMPBUFLEN, "%d",
 			   hide ? 1 : enforcing_enabled(fsi->state));
-
-#else
-	length = scnprintf(tmpbuf, TMPBUFLEN, "%d",
-			   enforcing_enabled(fsi->state));
-#endif
 	return simple_read_from_buffer(buf, count, ppos, tmpbuf, length);
 }
 
@@ -184,11 +197,10 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 	if (sscanf(page, "%d", &new_value) != 1)
 		goto out;
 
-#ifdef CONFIG_SELINUX_SPOOF
-	new_value = 0;
-#else
-	new_value = !!new_value;
-#endif
+	if (sel_spoof_enabled())
+		new_value = 0;
+	else
+		new_value = !!new_value;
 
 	old_value = enforcing_enabled(state);
 	if (new_value != old_value) {
