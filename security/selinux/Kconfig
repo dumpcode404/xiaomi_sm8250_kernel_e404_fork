@@ -106,8 +106,9 @@ config SELINUX_SPOOF
 	depends on SECURITY_SELINUX
 	default y
 	help
-	  Report SELinux as enforcing and ignore writes to the enforcing
-	  node for the benefit of userspace.  On by default and compiled
+	  Report SELinux as enforcing (enforce node and mmap status
+	  page) to every userspace reader and ignore writes to the
+	  enforcing node while enabled.  On by default and compiled
 	  into every build; AnyKernel3 turns it off at flash time unless
 	  the user selects the spoof in manual mode.
 

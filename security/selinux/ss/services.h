@@ -30,6 +30,7 @@ struct selinux_ss {
 	u32 latest_granting;
 	struct selinux_map map;
 	struct page *status_page;
+	struct page *spoof_status_page;
 	struct mutex status_lock;
 } __randomize_layout;
 
