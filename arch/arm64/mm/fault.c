@@ -640,6 +640,19 @@ static int do_alignment_fault(unsigned long addr, unsigned int esr,
 
 static int do_bad(unsigned long addr, unsigned int esr, struct pt_regs *regs)
 {
+	/*
+	 * Address size faults from EL1 (e.g. a uaccess to a user pointer
+	 * whose translation raises DFSC 0x00-0x03) land here without ever
+	 * consulting the exception table.  A put_user() from the exit path
+	 * (mm_release()->clear_child_tid) to such an address must fail
+	 * with -EFAULT instead of panicking, so try the ex_table fixup
+	 * first, mirroring __do_kernel_fault().  EL0 faults and EL1
+	 * faults with no fixup entry keep the previous behaviour.
+	 */
+	if (!user_mode(regs) && !is_el1_instruction_abort(esr) &&
+	    fixup_exception(regs))
+		return 0;
+
 	return 1; /* "fault" */
 }
 
