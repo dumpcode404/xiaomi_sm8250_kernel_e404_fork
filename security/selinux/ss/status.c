@@ -89,7 +89,8 @@ struct page *selinux_kernel_spoof_status_page(struct selinux_state *state)
 
 	mutex_lock(&state->ss->status_lock);
 	if (!state->ss->spoof_status_page) {
-		state->ss->spoof_status_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		state->ss->spoof_status_page =
+			alloc_page(GFP_KERNEL | __GFP_ZERO);
 
 		if (state->ss->spoof_status_page) {
 			status = page_address(state->ss->spoof_status_page);
@@ -97,14 +98,17 @@ struct page *selinux_kernel_spoof_status_page(struct selinux_state *state)
 			status->version = SELINUX_KERNEL_STATUS_VERSION;
 			status->enforcing = 1;
 			if (state->ss->status_page) {
-				real_status = page_address(state->ss->status_page);
+				real_status =
+					page_address(state->ss->status_page);
 				status->sequence = real_status->sequence & ~1U;
 				status->policyload = real_status->policyload;
-				status->deny_unknown = real_status->deny_unknown;
+				status->deny_unknown =
+					real_status->deny_unknown;
 			} else {
 				status->sequence = 0;
 				status->policyload = 0;
-				status->deny_unknown = !security_get_allow_unknown(state);
+				status->deny_unknown =
+					!security_get_allow_unknown(state);
 			}
 		}
 	}

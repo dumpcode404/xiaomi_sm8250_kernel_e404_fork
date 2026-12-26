@@ -147,9 +147,11 @@ static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
 	ssize_t length;
 	bool hide = false;
 
-	/* Spoof for every reader (apps, GMS and root alike): the whole
+	/*
+	 * Spoof for every reader (apps, GMS and root alike): the whole
 	 * point of the flash-time toggle is that nothing in userspace
-	 * should observe (or change) the real permissive state. */
+	 * should observe (or change) the real permissive state.
+	 */
 	if (sel_spoof_enabled())
 		hide = true;
 
