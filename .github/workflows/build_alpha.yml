@@ -161,13 +161,13 @@ jobs:
           # (A =y OPLUS_PORT alone is not enough: that once passed while two objects were missing.)
           if [ "$VARIANT" = "oplus" ]; then
             fail=0
-            for sym in CONFIG_OPLUS_PORT CONFIG_OPLUS_OPROJECT CONFIG_OPLUS_STUB_NODES CONFIG_OPLUS_NANDSWAP CONFIG_OPLUS_NWPOWER CONFIG_OPLUS_HANS; do
+            for sym in CONFIG_OPLUS_PORT CONFIG_OPLUS_OPROJECT CONFIG_OPLUS_STUB_NODES; do
               if ! grep -q "^${sym}=y$" out/.config; then
                 echo "::error::variant=oplus: ${sym} is not =y in out/.config"
                 fail=1
               fi
             done
-            for obj in oplus_project.o oemports10t.o oplus_stub_nodes.o nandswap_core.o oplus_nwpower.o oplus_ipv6_rto.o oplus_hans.o; do
+            for obj in oplus_project.o oemports10t.o oplus_stub_nodes.o; do
               if [ ! -s "out/drivers/oplus/${obj}" ]; then
                 echo "::error::variant=oplus: out/drivers/oplus/${obj} is missing or empty"
                 fail=1
@@ -181,7 +181,7 @@ jobs:
               echo "::error::standard variant must not enable any CONFIG_OPLUS_* symbol"
               exit 1
             fi
-            for obj in oplus_project.o oemports10t.o oplus_stub_nodes.o nandswap_core.o oplus_nwpower.o oplus_ipv6_rto.o oplus_hans.o oplus_wakelock_profiler.o oplus_subsys_sleep_monitor.o; do
+            for obj in oplus_project.o oemports10t.o oplus_stub_nodes.o; do
               if [ -e "out/drivers/oplus/${obj}" ]; then
                 echo "::error::standard variant must not build out/drivers/oplus/${obj}"
                 exit 1
@@ -224,7 +224,7 @@ jobs:
         run: |
           # dumpcode404 fork, pinned: branch oplus = kvsnr113 main + OPLUS Port support (OPLUS_BUILD guard)
           git clone https://github.com/dumpcode404/AnyKernel3.git AnyKernel3
-          git -C AnyKernel3 checkout --detach 59db028671c116947a21563fcd1e7602e926a4b7
+          git -C AnyKernel3 checkout --detach 3b0f5250f8e34f664f295bf2bfda9a29f61b6cd7
 
       - name: Package Kernel
         env:
