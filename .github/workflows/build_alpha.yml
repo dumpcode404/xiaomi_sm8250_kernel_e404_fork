@@ -19,7 +19,7 @@ on:
           - default
           - oplus
       selinux_spoof:
-        description: "SELinux enforcing spoof extra feature (merge vendor/selinux_spoof.config; requires a kernel_branch carrying CONFIG_SELINUX_SPOOF, e.g. stable-beta/stable-beta-oplus)"
+        description: "SELinux enforcing spoof compiled default (merge vendor/selinux_spoof.config; AK3 can still override at flash time; requires CONFIG_SELINUX_SPOOF branch)"
         required: false
         default: "off"
         type: choice
@@ -253,7 +253,7 @@ jobs:
         run: |
           # dumpcode404 fork, pinned: branch oplus = kvsnr113 main + OPLUS Port support (OPLUS_BUILD guard)
           git clone https://github.com/dumpcode404/AnyKernel3.git AnyKernel3
-          git -C AnyKernel3 checkout --detach 3b0f5250f8e34f664f295bf2bfda9a29f61b6cd7
+          git -C AnyKernel3 checkout --detach 319a23d577a54f6e1a4dcd07cecfe29fdf69736b
 
       - name: Package Kernel
         env:
