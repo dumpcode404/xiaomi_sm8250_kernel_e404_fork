@@ -104,10 +104,11 @@ config SECURITY_SELINUX_SIDTAB_HASH_BITS
 config SELINUX_SPOOF
 	bool "Spoof SELinux enforcing status"
 	depends on SECURITY_SELINUX
-	default y if OPLUS_PORT
+	default y
 	help
 	  Report SELinux as enforcing and ignore writes to the enforcing
-	  node for the benefit of userspace.  Enabled automatically with
-	  OPLUS_PORT, but can be selected independently.
+	  node for the benefit of userspace.  On by default and compiled
+	  into every build; AnyKernel3 turns it off at flash time unless
+	  the user selects the spoof in manual mode.
 
 	  If unsure, say N.
