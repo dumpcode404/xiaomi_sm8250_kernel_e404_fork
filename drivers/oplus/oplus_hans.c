@@ -32,6 +32,10 @@
 #define HANS_FAMILY_VERSION	1
 #define HANS_ATTR_MSG_MAX	1
 #define HANS_CMD_GENL		1
+#define HANS_ATTR_MSG_GENL	1
+
+#define NLA_DATA(na) ((char *)((char *)(na) + NLA_HDRLEN))
+#define NLA_PAYLOAD(len) ((len) - NLA_HDRLEN)
 
 enum message_type {
 	ASYNC_BINDER,
@@ -74,7 +78,6 @@ static const struct genl_ops hans_genl_ops[] = {
 };
 
 static struct genl_family hans_genl_family = {
-	.id = GENL_ID_GENERATE,
 	.hdrsize = 0,
 	.name = HANS_FAMILY,
 	.version = HANS_FAMILY_VERSION,
