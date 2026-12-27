@@ -21,7 +21,7 @@ struct oplus_td_node {
 	char buf[64];
 };
 
-static int td_read(struct file *file, char __user *buf, size_t count,
+static ssize_t td_read(struct file *file, char __user *buf, size_t count,
 		   loff_t *ppos)
 {
 	struct oplus_td_node *node = PDE_DATA(file_inode(file));
