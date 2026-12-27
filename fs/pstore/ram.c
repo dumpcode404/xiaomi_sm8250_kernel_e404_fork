@@ -17,6 +17,7 @@
 #include <linux/ioport.h>
 #include <linux/platform_device.h>
 #include <linux/mm.h>
+#include <linux/memblock.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/compiler.h>
