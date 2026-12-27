@@ -108,6 +108,11 @@
 #include <net/busy_poll.h>
 #include <linux/errqueue.h>
 
+#ifdef CONFIG_OPLUS_NWPOWER
+#include <net/oplus_nwpower.h>
+#include <linux/e404_attributes.h>
+#endif
+
 #ifdef CONFIG_NET_RX_BUSY_POLL
 unsigned int sysctl_net_busy_read __read_mostly;
 unsigned int sysctl_net_busy_poll __read_mostly;
@@ -423,6 +428,13 @@ struct file *sock_alloc_file(struct socket *sock, int flags, const char *dname)
 
 	sock->file = file;
 	file->private_data = sock;
+#ifdef CONFIG_OPLUS_NWPOWER
+	if (early_rom_type == 3 && sock->sk) {
+		strscpy(sock->sk->sk_cmdline, current->group_leader->comm,
+			TASK_COMM_LEN);
+		sock->sk->sk_oplus_pid = current->tgid;
+	}
+#endif
 	return file;
 }
 EXPORT_SYMBOL(sock_alloc_file);
@@ -1788,6 +1800,13 @@ int __sys_connect(int fd, struct sockaddr __user *uservaddr, int addrlen)
 	if (err < 0)
 		goto out_put;
 
+#ifdef CONFIG_OPLUS_NWPOWER
+	if (oplus_check_socket_in_blacklist(OPLUS_NET_OUTPUT, sock)) {
+		err = -EACCES;
+		goto out_put;
+	}
+#endif
+
 	err =
 	    security_socket_connect(sock, (struct sockaddr *)&address, addrlen);
 	if (err)
@@ -1905,6 +1924,13 @@ int __sys_sendto(int fd, void __user *buff, size_t len, unsigned int flags,
 	if (!sock)
 		goto out;
 
+#ifdef CONFIG_OPLUS_NWPOWER
+	if (oplus_check_socket_in_blacklist(OPLUS_NET_OUTPUT, sock)) {
+		err = -EACCES;
+		goto out_put;
+	}
+#endif
+
 	msg.msg_name = NULL;
 	msg.msg_control = NULL;
 	msg.msg_controllen = 0;
@@ -1965,6 +1991,13 @@ int __sys_recvfrom(int fd, void __user *ubuf, size_t size, unsigned int flags,
 	sock = sockfd_lookup_light(fd, &err, &fput_needed);
 	if (!sock)
 		goto out;
+
+#ifdef CONFIG_OPLUS_NWPOWER
+	if (oplus_check_socket_in_blacklist(OPLUS_NET_INPUT, sock)) {
+		fput_light(sock->file, fput_needed);
+		return -EACCES;
+	}
+#endif
 
 	msg.msg_control = NULL;
 	msg.msg_controllen = 0;
@@ -2316,6 +2349,13 @@ long __sys_sendmsg(int fd, struct user_msghdr __user *msg, unsigned int flags,
 	if (!sock)
 		goto out;
 
+#ifdef CONFIG_OPLUS_NWPOWER
+	if (oplus_check_socket_in_blacklist(OPLUS_NET_OUTPUT, sock)) {
+		fput_light(sock->file, fput_needed);
+		return -EACCES;
+	}
+#endif
+
 	err = ___sys_sendmsg(sock, msg, &msg_sys, flags, NULL, 0);
 
 	fput_light(sock->file, fput_needed);
@@ -2357,6 +2397,13 @@ int __sys_sendmmsg(int fd, struct mmsghdr __user *mmsg, unsigned int vlen,
 
 	used_address.name_len = UINT_MAX;
 	entry = mmsg;
+
+#ifdef CONFIG_OPLUS_NWPOWER
+	if (oplus_check_socket_in_blacklist(OPLUS_NET_OUTPUT, sock)) {
+		fput_light(sock->file, fput_needed);
+		return -EACCES;
+	}
+#endif
 	compat_entry = (struct compat_mmsghdr __user *)mmsg;
 	err = 0;
 	flags |= MSG_BATCH;
@@ -2489,6 +2536,13 @@ long __sys_recvmsg(int fd, struct user_msghdr __user *msg, unsigned int flags,
 	if (!sock)
 		goto out;
 
+#ifdef CONFIG_OPLUS_NWPOWER
+	if (oplus_check_socket_in_blacklist(OPLUS_NET_INPUT, sock)) {
+		fput_light(sock->file, fput_needed);
+		return -EACCES;
+	}
+#endif
+
 	err = ___sys_recvmsg(sock, msg, &msg_sys, flags, 0);
 
 	fput_light(sock->file, fput_needed);
@@ -2527,6 +2581,13 @@ int __sys_recvmmsg(int fd, struct mmsghdr __user *mmsg, unsigned int vlen,
 	sock = sockfd_lookup_light(fd, &err, &fput_needed);
 	if (!sock)
 		return err;
+
+#ifdef CONFIG_OPLUS_NWPOWER
+	if (oplus_check_socket_in_blacklist(OPLUS_NET_INPUT, sock)) {
+		fput_light(sock->file, fput_needed);
+		return -EACCES;
+	}
+#endif
 
 	if (likely(!(flags & MSG_ERRQUEUE))) {
 		err = sock_error(sock->sk);
