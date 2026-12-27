@@ -1916,6 +1916,7 @@ int hrtimers_cpu_starting(unsigned int cpu)
 	struct hrtimer_cpu_base *cpu_base = this_cpu_ptr(&hrtimer_bases);
 
 	/* A partial hotplug cycle can skip the prepare callback. */
+	cpu_base->online = 1;
 	cpu_base->active_bases = 0;
 	cpu_base->hres_active = 0;
 	cpu_base->hang_detected = 0;
