@@ -9135,14 +9135,14 @@ static struct uclamp_param uclamp_assist_tgts[] = {
 	{"top-app",				"0", "max", 1, 20480},
 	{"rt",					"0", "max", 0, 12288},
 	{"nnapi-hal",			"0", "max", 0, 10240},
-	{"foreground",			"0", "90",  0, 12288},
+	{"foreground",			"0", "70",  0, 12288},
 	{"display",				"0", "max", 1, 16384},
 	{"audio-app",			"0", "max", 1,  8192},
 	{"camera-daemon",		"0", "max", 0, 10240},
 	{"system",				"0", "max", 0, 10240},
 	{"dex2oat",				"0", "20",  0, 	 512},
-	{"background",			"0", "30",  0,  1024},
-	{"system-background",	"0", "50",  0,  1024},
+	{"background",			"0", "20",  0,  1024},
+	{"system-background",	"0", "30",  0,  1024},
 };
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
