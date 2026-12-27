@@ -337,7 +337,7 @@ static int ufs_qcom_enable_hw_clk_gating(struct ufs_hba *hba)
 		REG_UFS_CFG2);
 
 	/* Ensure that HW clock gating is enabled before next operations */
-	mb();
+	ufshcd_readl(hba, REG_UFS_CFG2);
 
 	/* Enable Qunipro internal clock gating if supported */
 	if (!ufs_qcom_cap_qunipro_clk_gating(host))
@@ -493,7 +493,7 @@ static int __ufs_qcom_cfg_timers(struct ufs_hba *hba, u32 gear,
 		 * make sure above write gets applied before we return from
 		 * this function.
 		 */
-		mb();
+		ufshcd_readl(hba, REG_UFS_SYS1CLK_1US);
 	}
 
 	if (ufs_qcom_cap_qunipro(host))
@@ -678,6 +678,9 @@ static int ufs_qcom_link_startup_post_change(struct ufs_hba *hba)
 	err = ufs_qcom_get_connected_tx_lanes(hba, &tx_lanes);
 	if (err)
 		goto out;
+
+	if (!tx_lanes || tx_lanes > UFS_QCOM_LIMIT_NUM_LANES_TX)
+		return -EINVAL;
 
 	err = ufs_qcom_phy_set_tx_lane_enable(phy, tx_lanes);
 	if (err) {

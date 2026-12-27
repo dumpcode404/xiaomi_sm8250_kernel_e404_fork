@@ -512,6 +512,19 @@ static void  dispatcher_queue_context(struct adreno_device *adreno_dev,
 	spin_unlock(&dispatcher->plist_lock);
 }
 
+/*
+ * Writers hold the dispatcher mutex; submission and the fault timer
+ * sample individual counts without it.
+ */
+static void update_inflight(struct adreno_dispatcher *dispatcher,
+			    struct adreno_dispatcher_drawqueue *drawqueue,
+			    int delta)
+{
+	lockdep_assert_held(&dispatcher->mutex);
+	WRITE_ONCE(dispatcher->inflight, dispatcher->inflight + delta);
+	WRITE_ONCE(drawqueue->inflight, drawqueue->inflight + delta);
+}
+
 /**
  * sendcmd() - Send a drawobj to the GPU hardware
  * @dispatcher: Pointer to the adreno dispatcher struct
@@ -536,16 +549,14 @@ static int sendcmd(struct adreno_device *adreno_dev,
 		return -EBUSY;
 	}
 
-	dispatcher->inflight++;
-	dispatch_q->inflight++;
+	update_inflight(dispatcher, dispatch_q, 1);
 
 	if (dispatcher->inflight == 1 &&
-			!test_bit(ADRENO_DISPATCHER_POWER, &dispatcher->priv)) {
+	    !test_bit(ADRENO_DISPATCHER_POWER, &dispatcher->priv)) {
 		/* Time to make the donuts.  Turn on the GPU */
 		ret = kgsl_active_count_get(device);
 		if (ret) {
-			dispatcher->inflight--;
-			dispatch_q->inflight--;
+			update_inflight(dispatcher, dispatch_q, -1);
 			mutex_unlock(&device->mutex);
 			return ret;
 		}
@@ -600,8 +611,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 
 
 	if (ret) {
-		dispatcher->inflight--;
-		dispatch_q->inflight--;
+		update_inflight(dispatcher, dispatch_q, -1);
 
 		mutex_unlock(&device->mutex);
 
@@ -1492,7 +1502,7 @@ int adreno_dispatcher_queue_cmds(struct kgsl_device_private *dev_priv,
 	 * queue will try to schedule new commands anyway.
 	 */
 
-	if (dispatch_q->inflight < _context_drawobj_burst)
+	if (READ_ONCE(dispatch_q->inflight) < _context_drawobj_burst)
 		adreno_dispatcher_issuecmds(adreno_dev);
 done:
 	if (test_and_clear_bit(ADRENO_CONTEXT_FAULT, &context->priv))
@@ -1948,7 +1958,7 @@ static void recover_dispatch_q(struct kgsl_device *device,
 		process_cmdobj_fault(device, replay,
 					count, base, fault);
 replay:
-	dispatch_q->inflight = 0;
+	WRITE_ONCE(dispatch_q->inflight, 0);
 	dispatch_q->head = dispatch_q->tail = 0;
 	/* Remove any pending cmdobj's that have been invalidated */
 	remove_invalidated_cmdobjs(device, replay, count);
@@ -2156,7 +2166,7 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 	}
 
 	/* Reset the dispatcher queue */
-	dispatcher->inflight = 0;
+	WRITE_ONCE(dispatcher->inflight, 0);
 
 	/* Reset the GPU and make sure halt is not set during recovery */
 	halt = adreno_gpu_halt(adreno_dev);
@@ -2290,8 +2300,7 @@ static int adreno_dispatch_retire_drawqueue(struct adreno_device *adreno_dev,
 
 		retire_cmdobj(adreno_dev, cmdobj);
 
-		dispatcher->inflight--;
-		drawqueue->inflight--;
+		update_inflight(dispatcher, drawqueue, -1);
 
 		drawqueue->cmd_q[drawqueue->head] = NULL;
 
@@ -2528,7 +2537,7 @@ static void adreno_dispatcher_fault_timer(struct timer_list *t)
 	if (!fault_detect_read_compare(adreno_dev)) {
 		adreno_set_gpu_fault(adreno_dev, ADRENO_SOFT_FAULT);
 		adreno_dispatcher_schedule(KGSL_DEVICE(adreno_dev));
-	} else if (dispatcher->inflight > 0) {
+	} else if (READ_ONCE(dispatcher->inflight) > 0) {
 		mod_timer(&dispatcher->fault_timer,
 			jiffies + msecs_to_jiffies(_fault_timer_interval));
 	}

@@ -608,7 +608,7 @@
 			compatible = "ramoops";
 			reg = <0x0 0xb0000000 0x0 0x100000>;
 			record-size = <0x100000>;
-			max-reason = <4>;
+			max-reason = <5>; /* KMSG_DUMP_SHUTDOWN */
 		};
 
 		/* global autoconfigured region for contiguous allocations */
