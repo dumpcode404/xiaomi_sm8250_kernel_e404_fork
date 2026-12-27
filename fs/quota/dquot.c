@@ -822,7 +822,6 @@ we_slept:
 #endif
 	put_dquot_last(dquot);
 	spin_unlock(&dq_list_lock);
-	queue_delayed_work(quota_unbound_wq, &quota_release_work, 1);
 }
 EXPORT_SYMBOL(dqput);
 
