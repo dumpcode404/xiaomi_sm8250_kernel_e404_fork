@@ -502,7 +502,7 @@ OPLUS_CHG_SHOW(batt_voltage_now, "battery", POWER_SUPPLY_PROP_VOLTAGE_NOW)
 OPLUS_CHG_SHOW(batt_current_now, "battery", POWER_SUPPLY_PROP_CURRENT_NOW)
 OPLUS_CHG_SHOW(batt_temp, "battery", POWER_SUPPLY_PROP_TEMP)
 OPLUS_CHG_SHOW(batt_status, "battery", POWER_SUPPLY_PROP_STATUS)
-OPLUS_CHG_SHOW(batt_health, "battery", POWER_SUPPLY_PROP_HEALTH)
+OPLUS_CHG_SHOW(batt_health_val, "battery", POWER_SUPPLY_PROP_HEALTH)
 OPLUS_CHG_SHOW(usb_online, "usb", POWER_SUPPLY_PROP_ONLINE)
 OPLUS_CHG_SHOW(usb_voltage_now, "usb", POWER_SUPPLY_PROP_VOLTAGE_NOW)
 OPLUS_CHG_SHOW(usb_current_now, "usb", POWER_SUPPLY_PROP_CURRENT_NOW)
@@ -512,7 +512,8 @@ static DEVICE_ATTR(batt_voltage_now, 0444, batt_voltage_now_show, NULL);
 static DEVICE_ATTR(batt_current_now, 0444, batt_current_now_show, NULL);
 static DEVICE_ATTR(batt_temp, 0444, batt_temp_show, NULL);
 static DEVICE_ATTR(batt_status, 0444, batt_status_show, NULL);
-static DEVICE_ATTR(batt_health, 0444, batt_health_show, NULL);
+static struct device_attribute dev_attr_batt_health =
+	__ATTR(batt_health, 0444, batt_health_val_show, NULL);
 static DEVICE_ATTR(usb_online, 0444, usb_online_show, NULL);
 static DEVICE_ATTR(usb_voltage_now, 0444, usb_voltage_now_show, NULL);
 static DEVICE_ATTR(usb_current_now, 0444, usb_current_now_show, NULL);
