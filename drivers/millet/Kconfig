@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "Xiaomi HyperOS Millet Monitor"
+
+config MILLET
+	bool "Xiaomi Millet background process freezer monitor (HyperOS)"
+	depends on NET && INET && IPV6 && PROC_FS && CGROUPS && CGROUP_FREEZER
+	depends on ANDROID_BINDER_IPC && ANDROID_VENDOR_HOOKS && E404_ATTRIBUTES
+	select TRACEPOINTS
+	select TRACING
+	default n
+	help
+	  Clean-room implementation of the Xiaomi HyperOS Millet Netlink
+	  monitor (SIG, BINDER, BINDER_STAT, PKG, HANDSHK) for Poco F4
+	  (munch), using Android GKI vendor hooks and cgroup v2 freezer
+	  state.
+
+	  The driver is built in but only initializes when the DTBO flashed
+	  by AnyKernel3 selects the HyperOS/MIUI variant (dtbo_oem,
+	  dtbo_type == 2).
+
+config MILLET_NETLINK_PROTO
+	int "Millet Netlink protocol number"
+	depends on MILLET
+	range 16 31
+	default 31
+	help
+	  Netlink protocol number matching ro.millet.netlink in userspace
+	  (31 on HyperOS 4).
+
+config MILLET_PKG_NETFILTER
+	bool "Enable Netfilter LOCAL_IN packet wakeup for concerned UIDs"
+	depends on MILLET && NETFILTER
+	default y
+	help
+	  Monitor inbound IPv4/IPv6 TCP packets destined for concerned
+	  frozen UIDs registered by GreezeManagerService and emit PKG
+	  wakeup notifications.
+
+config MILLET_DEBUG
+	bool "Enable verbose Millet kernel debug logging"
+	depends on MILLET
+	default n
+	help
+	  Print debug messages for Netlink handshakes, queries, and events.
+
+endmenu
