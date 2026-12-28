@@ -928,6 +928,19 @@ int f2fs_setattr(struct dentry *dentry, struct iattr *attr)
 		!f2fs_is_compress_backend_ready(inode))
 		return -EOPNOTSUPP;
 
+	if ((attr->ia_valid & ATTR_SIZE) && f2fs_is_pinned_file(inode)) {
+		u32 rem;
+
+		/* Recovery can only discard whole preallocated sections. */
+		if (attr->ia_size > i_size_read(inode) ||
+		    !IS_ALIGNED(attr->ia_size, PAGE_SIZE))
+			return -EINVAL;
+		div_u64_rem(attr->ia_size >> PAGE_SHIFT,
+			    CAP_BLKS_PER_SEC(F2FS_I_SB(inode)), &rem);
+		if (rem)
+			return -EINVAL;
+	}
+
 	err = setattr_prepare(dentry, attr);
 	if (err)
 		return err;
@@ -1711,6 +1724,16 @@ static int expand_inode_data(struct inode *inode, loff_t offset,
 
 		map.m_len = sec_blks;
 next_alloc:
+		if (unlikely(is_sbi_flag_set(sbi, SBI_CP_DISABLED)) &&
+		    has_not_enough_free_secs(sbi, 0, 0)) {
+			err = -ENOSPC;
+			f2fs_warn(sbi,
+				"ino:%lu, start:%lu, end:%lu, need to trigger GC to "
+				"reclaim enough free segment when checkpoint is enabled",
+				inode->i_ino, pg_start, pg_end);
+			goto out_err;
+		}
+
 		if (has_not_enough_free_secs(sbi, 0,
 			GET_SEC_FROM_SEG(sbi, overprovision_segments(sbi)))) {
 			f2fs_down_write(&sbi->gc_lock);
@@ -3373,7 +3396,7 @@ static int f2fs_ioc_resize_fs(struct file *filp, unsigned long arg)
 			   sizeof(block_count)))
 		return -EFAULT;
 
-	return f2fs_resize_fs(sbi, block_count);
+	return f2fs_resize_fs(filp, block_count);
 }
 
 static int f2fs_ioc_enable_verity(struct file *filp, unsigned long arg)

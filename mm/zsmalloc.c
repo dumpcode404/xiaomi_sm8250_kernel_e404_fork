@@ -140,7 +140,6 @@
 #define ZS_OBJ_PFN_SHIFT	(BITS_PER_LONG - _PFN_BITS)
 
 #define HUGE_BITS	1
-#define FULLNESS_BITS	4
 #define CLASS_BITS	8
 #define MAGIC_VAL_BITS	8
 
@@ -339,10 +338,10 @@ struct zspage_lock {
 struct zspage {
 	struct {
 		unsigned int huge:HUGE_BITS;
-		unsigned int fullness:FULLNESS_BITS;
 		unsigned int class:CLASS_BITS + 1;
 		unsigned int magic:MAGIC_VAL_BITS;
 	};
+	unsigned int fullness;
 	unsigned int inuse;
 	unsigned int freeobj;
 	struct page *first_page;
@@ -686,21 +685,28 @@ static struct size_class *lookup_size_class(struct zs_pool *pool, size_t size)
 	return pool->size_class[get_size_class_index(size + ZS_HANDLE_SIZE)];
 }
 
+/* Writers hold class->lock, but zs_shrinker_count() samples without it. */
 static inline void class_stat_add(struct size_class *class, int type,
 				  unsigned long cnt)
 {
-	class->stats.objs[type] += cnt;
+	unsigned long *stat = &class->stats.objs[type];
+
+	lockdep_assert_held(&class->lock);
+	WRITE_ONCE(*stat, READ_ONCE(*stat) + cnt);
 }
 
 static inline void class_stat_sub(struct size_class *class, int type,
 				  unsigned long cnt)
 {
-	class->stats.objs[type] -= cnt;
+	unsigned long *stat = &class->stats.objs[type];
+
+	lockdep_assert_held(&class->lock);
+	WRITE_ONCE(*stat, READ_ONCE(*stat) - cnt);
 }
 
 static inline unsigned long class_stat_read(struct size_class *class, int type)
 {
-	return class->stats.objs[type];
+	return READ_ONCE(class->stats.objs[type]);
 }
 
 #ifdef CONFIG_ZSMALLOC_STAT

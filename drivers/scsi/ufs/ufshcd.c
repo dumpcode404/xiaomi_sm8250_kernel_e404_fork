@@ -995,7 +995,7 @@ static void ufshcd_print_host_state(struct ufs_hba *hba)
 	dev_err(hba->dev, "PM in progress=%d, sys. suspended=%d\n",
 		hba->pm_op_in_progress, hba->is_sys_suspended);
 	dev_err(hba->dev, "Auto BKOPS=%d, Host self-block=%d\n",
-		hba->auto_bkops_enabled, hba->host->host_self_blocked);
+		hba->auto_bkops_enabled, data_race(hba->host->host_self_blocked));
 	dev_err(hba->dev, "Clk gate=%d, hibern8 on idle=%d\n",
 		hba->clk_gating.state, hba->hibern8_on_idle.state);
 	dev_err(hba->dev, "error handling flags=0x%x, req. abort count=%d\n",
@@ -3101,8 +3101,6 @@ int ufshcd_send_command(struct ufs_hba *hba, unsigned int task_tag)
 	ufshcd_clk_scaling_start_busy(hba);
 	__set_bit(task_tag, &hba->outstanding_reqs);
 	ufshcd_writel(hba, 1 << task_tag, REG_UTP_TRANSFER_REQ_DOOR_BELL);
-	/* Make sure that doorbell is committed immediately */
-	wmb();
 	ufshcd_update_tag_stats(hba, task_tag);
 	return 0;
 }
@@ -3360,12 +3358,19 @@ static int ufshcd_map_sg(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
 		prd = (struct ufshcd_sg_entry *)lrbp->ucd_prdt_ptr;
 
 		scsi_for_each_sg(cmd, sg, sg_segments, i) {
-			prd->size =
-				cpu_to_le32(((u32) sg_dma_len(sg))-1);
-			prd->base_addr =
-				cpu_to_le32(lower_32_bits(sg->dma_address));
-			prd->upper_addr =
-				cpu_to_le32(upper_32_bits(sg->dma_address));
+			const unsigned int len = sg_dma_len(sg);
+
+			/*
+			 * From the UFSHCI spec: "Data Byte Count (DBC): A '0'
+			 * based value that indicates the length, in bytes, of
+			 * the data block. A maximum of length of 256KB may
+			 * exist for any entry. Bits 1:0 of this field shall be
+			 * 11b to indicate Dword granularity. A value of '3'
+			 * indicates 4 bytes, '7' indicates 8 bytes, etc."
+			 */
+			WARN_ONCE(len > 256 * 1024, "len = %#x\n", len);
+			prd->size = cpu_to_le32(len - 1);
+			prd->addr = cpu_to_le64(sg->dma_address);
 			prd->reserved = 0;
 			prd = (void *)prd + hba->sg_entry_size;
 		}
@@ -3390,7 +3395,11 @@ static void ufshcd_enable_intr(struct ufs_hba *hba, u32 intrs)
 		rw = set & INTERRUPT_MASK_RW_VER_10;
 		set = rw | ((set ^ intrs) & intrs);
 	} else {
+		u32 old_val = set;
+
 		set |= intrs;
+		if (set == old_val)
+			return;
 	}
 
 	ufshcd_writel(hba, set, REG_INTERRUPT_ENABLE);
@@ -3412,7 +3421,11 @@ static void ufshcd_disable_intr(struct ufs_hba *hba, u32 intrs)
 		set = rw | ((set & intrs) & ~INTERRUPT_MASK_RW_VER_10);
 
 	} else {
+		u32 old_val = set;
+
 		set &= ~intrs;
+		if (set == old_val)
+			return;
 	}
 
 	ufshcd_writel(hba, set, REG_INTERRUPT_ENABLE);
@@ -3912,10 +3925,6 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 		goto out;
 	}
 
-
-	/* Make sure descriptors are ready before ringing the doorbell */
-	wmb();
-
 	/* issue command to the controller */
 	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
 	ufshcd_vops_setup_xfer_req(hba, tag, (lrbp->cmd ? true : false));
@@ -3970,27 +3979,21 @@ static int ufshcd_compose_dev_cmd(struct ufs_hba *hba,
 	return ufshcd_comp_devman_upiu(hba, lrbp);
 }
 
-static int
-ufshcd_clear_cmd(struct ufs_hba *hba, int tag)
+static int ufshcd_wait_for_cmd_clear(struct ufs_hba *hba, int tag)
 {
-	int err = 0;
-	unsigned long flags;
-	u32 mask = 1 << tag;
+	return ufshcd_wait_for_register(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL,
+					BIT(tag), 0, 1000, 1000, true);
+}
 
-	/* clear outstanding transaction before retry */
+static int ufshcd_clear_cmd(struct ufs_hba *hba, int tag)
+{
+	unsigned long flags;
+
 	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
 	ufshcd_utrl_clear(hba, tag);
 	ufs_spin_unlock_irqrestore(hba->host->host_lock, flags);
 
-	/*
-	 * wait for for h/w to clear corresponding bit in door-bell.
-	 * max. wait is 1 sec.
-	 */
-	err = ufshcd_wait_for_register(hba,
-			REG_UTP_TRANSFER_REQ_DOOR_BELL,
-			mask, ~mask, 1000, 1000, true);
-
-	return err;
+	return ufshcd_wait_for_cmd_clear(hba, tag);
 }
 
 static int
@@ -4057,8 +4060,6 @@ static int ufshcd_wait_for_dev_cmd(struct ufs_hba *hba,
 	time_left = wait_for_completion_timeout(hba->dev_cmd.complete,
 			msecs_to_jiffies(max_timeout));
 
-	/* Make sure descriptors are ready before ringing the doorbell */
-	wmb();
 	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
 	hba->dev_cmd.complete = NULL;
 	if (likely(time_left)) {
@@ -4141,7 +4142,7 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 	struct ufshcd_lrb *lrbp;
 	int err;
 	int tag;
-	struct completion wait;
+	DECLARE_COMPLETION_ONSTACK(wait);
 	unsigned long flags;
 	bool has_read_lock = false;
 
@@ -4171,7 +4172,6 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 			   ufshcd_get_dev_cmd_tag(hba, &tag));
 	}
 
-	init_completion(&wait);
 	lrbp = &hba->lrb[tag];
 	WARN_ON(lrbp->cmd);
 	err = ufshcd_compose_dev_cmd(hba, lrbp, cmd_type, tag);
@@ -4179,8 +4179,6 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 		goto out_put_tag;
 
 	ufshcd_add_query_upiu_trace(hba, tag, "query_send");
-	/* Make sure descriptors are ready before ringing the doorbell */
-	wmb();
 	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
 	hba->dev_cmd.complete = &wait;
 	ufshcd_vops_setup_xfer_req(hba, tag, (lrbp->cmd ? true : false));
@@ -4714,12 +4712,21 @@ int ufshcd_read_desc_param(struct ufs_hba *hba,
 		goto out;
 	}
 
-	/* Check wherher we will not copy more data, than available */
-	if (is_kmalloc && param_size > buff_len)
-		param_size = buff_len;
-
-	if (is_kmalloc)
+	if (is_kmalloc) {
+		/* The response may be shorter than the cached length. */
+		if (param_offset >= buff_len) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (param_size > buff_len - param_offset) {
+			if (desc_id != QUERY_DESC_IDN_STRING) {
+				ret = -EINVAL;
+				goto out;
+			}
+			param_size = buff_len - param_offset;
+		}
 		memcpy(param_read_buf, &desc_buf[param_offset], param_size);
+	}
 out:
 	if (is_kmalloc)
 		kfree(desc_buf);
@@ -4772,34 +4779,34 @@ int ufshcd_read_string_desc(struct ufs_hba *hba, int desc_index,
 	}
 
 	if (ascii) {
-		int desc_len;
-		int ascii_len;
-		int i;
+		int desc_len = buf[QUERY_DESC_LENGTH_OFFSET];
+		int units, ascii_len, i;
 		char *buff_ascii;
 
-		desc_len = buf[0];
-		/* remove header and divide by 2 to move from UTF16 to UTF8 */
-		ascii_len = (desc_len - QUERY_DESC_HDR_SIZE) / 2 + 1;
-		if (size < ascii_len + QUERY_DESC_HDR_SIZE) {
-			dev_err(hba->dev, "%s: buffer allocated size is too small\n",
-					__func__);
+		if (desc_len < QUERY_DESC_HDR_SIZE || desc_len > size ||
+		    (desc_len - QUERY_DESC_HDR_SIZE) % sizeof(wchar_t)) {
+			err = -EINVAL;
+			goto out;
+		}
+
+		units = (desc_len - QUERY_DESC_HDR_SIZE) / sizeof(wchar_t);
+		/* Keep room for the header and NUL in the caller's buffer. */
+		ascii_len = min_t(u32, size, QUERY_DESC_MAX_SIZE);
+		if (ascii_len <= QUERY_DESC_HDR_SIZE) {
 			err = -ENOMEM;
 			goto out;
 		}
 
-		buff_ascii = kzalloc(ascii_len, GFP_KERNEL);
+		ascii_len = min(3 * units, ascii_len - QUERY_DESC_HDR_SIZE - 1);
+		buff_ascii = kzalloc(ascii_len + 1, GFP_KERNEL);
 		if (!buff_ascii) {
 			err = -ENOMEM;
 			goto out;
 		}
 
-		/*
-		 * the descriptor contains string in UTF16 format
-		 * we need to convert to utf-8 so it can be displayed
-		 */
-		utf16s_to_utf8s((wchar_t *)&buf[QUERY_DESC_HDR_SIZE],
-				desc_len - QUERY_DESC_HDR_SIZE,
-				UTF16_BIG_ENDIAN, buff_ascii, ascii_len);
+		ascii_len = utf16s_to_utf8s((wchar_t *)&buf[QUERY_DESC_HDR_SIZE],
+					    units, UTF16_BIG_ENDIAN, buff_ascii,
+					    ascii_len);
 
 		/* replace non-printable or non-ASCII characters with spaces */
 		for (i = 0; i < ascii_len; i++)
@@ -4808,7 +4815,7 @@ int ufshcd_read_string_desc(struct ufs_hba *hba, int desc_index,
 		memset(buf + QUERY_DESC_HDR_SIZE, 0,
 				size - QUERY_DESC_HDR_SIZE);
 		memcpy(buf + QUERY_DESC_HDR_SIZE, buff_ascii, ascii_len);
-		buf[QUERY_DESC_LENGTH_OFFSET] = ascii_len + QUERY_DESC_HDR_SIZE;
+		buf[QUERY_DESC_LENGTH_OFFSET] = QUERY_DESC_HDR_SIZE + ascii_len + 1;
 		kfree(buff_ascii);
 	}
 out:
@@ -5255,7 +5262,7 @@ EXPORT_SYMBOL_GPL(ufshcd_dme_get_attr);
  */
 static int ufshcd_uic_pwr_ctrl(struct ufs_hba *hba, struct uic_command *cmd)
 {
-	struct completion uic_async_done;
+	DECLARE_COMPLETION_ONSTACK(uic_async_done);
 	unsigned long flags;
 	u8 status;
 	int ret;
@@ -5263,7 +5270,6 @@ static int ufshcd_uic_pwr_ctrl(struct ufs_hba *hba, struct uic_command *cmd)
 	int wait_retries = 6; /* Allows 3secs max wait time */
 
 	mutex_lock(&hba->uic_cmd_mutex);
-	init_completion(&uic_async_done);
 	ufshcd_add_delay_before_dme_cmd(hba);
 
 	ufs_spin_lock_irqsave(hba->host->host_lock, flags);
@@ -5583,6 +5589,7 @@ static void ufshcd_init_pwr_info(struct ufs_hba *hba)
 static int ufshcd_get_max_pwr_mode(struct ufs_hba *hba)
 {
 	struct ufs_pa_layer_attr *pwr_info = &hba->max_pwr_info.info;
+	int ret;
 
 	if (hba->max_pwr_info.is_valid)
 		return 0;
@@ -5592,12 +5599,18 @@ static int ufshcd_get_max_pwr_mode(struct ufs_hba *hba)
 	pwr_info->hs_rate = PA_HS_MODE_B;
 
 	/* Get the connected lane count */
-	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES),
-			&pwr_info->lane_rx);
-	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDTXDATALANES),
-			&pwr_info->lane_tx);
+	ret = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES),
+			     &pwr_info->lane_rx);
+	if (ret)
+		return ret;
+	ret = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDTXDATALANES),
+			     &pwr_info->lane_tx);
+	if (ret)
+		return ret;
 
-	if (!pwr_info->lane_rx || !pwr_info->lane_tx) {
+	if (!pwr_info->lane_rx || !pwr_info->lane_tx ||
+	    pwr_info->lane_rx > UFS_MAX_LANES ||
+	    pwr_info->lane_tx > UFS_MAX_LANES) {
 		dev_err(hba->dev, "%s: invalid connected lanes value. rx=%d, tx=%d\n",
 				__func__,
 				pwr_info->lane_rx,
@@ -5892,12 +5905,6 @@ static int ufshcd_make_hba_operational(struct ufs_hba *hba)
 			REG_UTP_TASK_REQ_LIST_BASE_H);
 
 	/*
-	 * Make sure base address and interrupt setup are updated before
-	 * enabling the run/stop registers below.
-	 */
-	wmb();
-
-	/*
 	 * UCRDY, UTMRLDY and UTRLRDY bits must be 1
 	 */
 	reg = ufshcd_readl(hba, REG_CONTROLLER_STATUS);
@@ -6025,14 +6032,16 @@ static int ufshcd_hba_enable(struct ufs_hba *hba)
 }
 static int ufshcd_disable_tx_lcc(struct ufs_hba *hba, bool peer)
 {
-	int tx_lanes, i, err = 0;
+	u32 tx_lanes, i;
+	int err;
 
-	if (!peer)
-		ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDTXDATALANES),
-			       &tx_lanes);
-	else
-		ufshcd_dme_peer_get(hba, UIC_ARG_MIB(PA_CONNECTEDTXDATALANES),
-				    &tx_lanes);
+	err = ufshcd_dme_get_attr(hba, UIC_ARG_MIB(PA_CONNECTEDTXDATALANES),
+				  &tx_lanes, peer);
+	if (err)
+		return err;
+	if (!tx_lanes || tx_lanes > UFS_MAX_LANES)
+		return -EINVAL;
+
 	for (i = 0; i < tx_lanes; i++) {
 		if (!peer)
 			err = ufshcd_dme_set(hba,
@@ -6497,10 +6506,10 @@ ufshcd_transfer_rsp_status(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
 				"Reject UPIU not fully implemented\n");
 			break;
 		default:
-			result = DID_ERROR << 16;
 			dev_err(hba->dev,
 				"Unexpected request response code = %x\n",
 				result);
+			result = DID_ERROR << 16;
 			break;
 		}
 		break;
@@ -6911,6 +6920,8 @@ static int ufshcd_disable_auto_bkops(struct ufs_hba *hba)
 
 	hba->auto_bkops_enabled = false;
 	trace_ufshcd_auto_bkops_state(dev_name(hba->dev), 0);
+	hba->urgent_bkops_lvl = BKOPS_STATUS_PERF_IMPACT;
+	hba->is_urgent_bkops_lvl_checked = false;
 out:
 	return err;
 }
@@ -7027,7 +7038,8 @@ static void ufshcd_bkops_exception_event_handler(struct ufs_hba *hba)
 	 * impacted or critical. Handle these device by determining their urgent
 	 * bkops status at runtime.
 	 */
-	if (curr_status < BKOPS_STATUS_PERF_IMPACT) {
+	if (curr_status > BKOPS_STATUS_NO_OP &&
+	    curr_status < BKOPS_STATUS_PERF_IMPACT) {
 		dev_err(hba->dev, "%s: device raised urgent BKOPS exception for bkops status %d\n",
 				__func__, curr_status);
 		/* update the current status as the urgent bkops level */
@@ -7934,12 +7946,7 @@ static int ufshcd_issue_tm_cmd(struct ufs_hba *hba, int lun_id, int task_id,
 	/* send command to the controller */
 	__set_bit(free_slot, &hba->outstanding_tasks);
 
-	/* Make sure descriptors are ready before ringing the task doorbell */
-	wmb();
-
 	ufshcd_writel(hba, 1 << free_slot, REG_UTP_TASK_REQ_DOOR_BELL);
-	/* Make sure that doorbell is committed immediately */
-	wmb();
 
 	ufs_spin_unlock_irqrestore(host->host_lock, flags);
 
@@ -8001,15 +8008,20 @@ static int ufshcd_eh_device_reset_handler(struct scsi_cmnd *cmd)
 		goto out;
 	}
 
-	/* clear the commands that were pending for corresponding LUN */
-	for_each_set_bit(pos, &hba->outstanding_reqs, hba->nutrs) {
-		if (hba->lrb[pos].lun == lun) {
-			err = ufshcd_clear_cmd(hba, pos);
-			if (err)
-				break;
-		}
-	}
+	/* Keep tag selection and the clear write serialized with completion. */
 	ufs_spin_lock_irqsave(host->host_lock, flags);
+	for_each_set_bit(pos, &hba->outstanding_reqs, hba->nutrs) {
+		/* Device management requests also use zero in the LUN field. */
+		if (!hba->lrb[pos].cmd || hba->lrb[pos].lun != lun)
+			continue;
+
+		ufshcd_utrl_clear(hba, pos);
+		ufs_spin_unlock_irqrestore(host->host_lock, flags);
+		err = ufshcd_wait_for_cmd_clear(hba, pos);
+		ufs_spin_lock_irqsave(host->host_lock, flags);
+		if (err)
+			break;
+	}
 	ufshcd_transfer_req_compl(hba);
 	ufs_spin_unlock_irqrestore(host->host_lock, flags);
 
@@ -10251,7 +10263,7 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 	 * we are functional while we are here, skip host resume in error
 	 * handling context.
 	 */
-	hba->host->eh_noresume = 1;
+	WRITE_ONCE(hba->host->eh_noresume, 1);
 	if (!hba->dev_info.is_ufs_dev_wlun_ua_cleared) {
 		ret = ufshcd_send_request_sense(hba, sdp);
 		if (ret)
@@ -10281,7 +10293,7 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 		hba->curr_dev_pwr_mode = pwr_mode;
 out:
 	scsi_device_put(sdp);
-	hba->host->eh_noresume = 0;
+	WRITE_ONCE(hba->host->eh_noresume, 0);
 	/* PM callbacks must not return a packed SCSI result. */
 	return ret > 0 ? -EIO : ret;
 }

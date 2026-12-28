@@ -517,15 +517,15 @@ static unsigned int __resolve_freq(struct cpufreq_policy *policy,
 {
 	unsigned int idx;
 
-	target_freq = clamp_val(target_freq, policy->min, policy->max);
-
 	if (!policy->freq_table)
 		return target_freq;
 
 	idx = cpufreq_frequency_table_target(policy, target_freq, relation);
 	if (idx_p)
 		*idx_p = idx;
-	return policy->freq_table[idx].frequency;
+	policy->cached_resolved_idx = idx;
+	policy->cached_target_freq = policy->freq_table[idx].frequency;
+	return policy->cached_target_freq;
 }
 
 /**
@@ -541,6 +541,13 @@ static unsigned int __resolve_freq(struct cpufreq_policy *policy,
 unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
 					 unsigned int target_freq)
 {
+	unsigned int min = READ_ONCE(policy->min);
+	unsigned int max = READ_ONCE(policy->max);
+
+	if (unlikely(min > max))
+		min = max;
+	target_freq = clamp_val(target_freq, min, max);
+
 	if (cpufreq_driver->target_index) {
 		policy->cached_target_freq = __resolve_freq(policy, target_freq,
 						CPUFREQ_RELATION_L,
@@ -548,7 +555,6 @@ unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
 		return policy->cached_target_freq;
 	}
 
-	target_freq = clamp_val(target_freq, policy->min, policy->max);
 	policy->cached_target_freq = target_freq;
 
 	if (cpufreq_driver->resolve_freq) {
@@ -2166,7 +2172,15 @@ int cpufreq_driver_target(struct cpufreq_policy *policy,
 
 	down_write(&policy->rwsem);
 
-	ret = __cpufreq_driver_target(policy, target_freq, relation);
+	/*
+	 * The last CPU in the policy may have gone offline after the caller
+	 * obtained it, in which case the policy is inactive and must not be
+	 * used for changing the frequency.
+	 */
+	if (unlikely(policy_is_inactive(policy)))
+		ret = -EBUSY;
+	else
+		ret = __cpufreq_driver_target(policy, target_freq, relation);
 
 	up_write(&policy->rwsem);
 
@@ -2448,8 +2462,13 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 	blocking_notifier_call_chain(&cpufreq_policy_notifier_list,
 			CPUFREQ_NOTIFY, new_policy);
 
-	policy->min = new_policy->min;
-	policy->max = new_policy->max;
+	/*
+	 * Avoid storing intermediate values in policy->max or policy->min and
+	 * compiler optimizations around them because they may be accessed
+	 * concurrently by cpufreq_driver_resolve_freq() during the update.
+	 */
+	WRITE_ONCE(policy->max, new_policy->max);
+	WRITE_ONCE(policy->min, new_policy->min);
 	trace_cpu_frequency_limits(policy);
 
 	cpufreq_update_pressure(policy);

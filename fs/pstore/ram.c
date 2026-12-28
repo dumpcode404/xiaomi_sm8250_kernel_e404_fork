@@ -16,6 +16,9 @@
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/platform_device.h>
+#include <linux/mm.h>
+#include <linux/memblock.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/compiler.h>
 #include <linux/pstore_ram.h>
@@ -24,6 +27,8 @@
 #include <soc/qcom/minidump.h>
 
 #define RAMOOPS_KERNMSG_HDR "===="
+/* Prefix, 64-bit seconds, microseconds, compression flag and newline. */
+#define RAMOOPS_KERNMSG_HDR_SIZE 36
 #define MIN_MEM_SIZE 4096UL
 
 static ulong record_size = MIN_MEM_SIZE;
@@ -237,7 +242,7 @@ static ssize_t ftrace_log_combine(struct persistent_ram_zone *dest,
 	src_size = src->old_log_size - src_off;
 
 	total = dest_size + src_size;
-	merged_buf = kmalloc(total, GFP_KERNEL);
+	merged_buf = kvzalloc(total, GFP_KERNEL);
 	if (!merged_buf)
 		return -ENOMEM;
 
@@ -266,7 +271,7 @@ static ssize_t ftrace_log_combine(struct persistent_ram_zone *dest,
 		src_size -= record_size;
 	}
 
-	kfree(dest->old_log);
+	kvfree(dest->old_log);
 	dest->old_log = merged_buf;
 	dest->old_log_size = total;
 
@@ -362,7 +367,7 @@ static ssize_t ramoops_pstore_read(struct pstore_record *record)
 	/* ECC correction notice */
 	record->ecc_notice_size = persistent_ram_ecc_string(prz, NULL, 0);
 
-	record->buf = kmalloc(size + record->ecc_notice_size + 1, GFP_KERNEL);
+	record->buf = kvzalloc(size + record->ecc_notice_size + 1, GFP_KERNEL);
 	if (record->buf == NULL) {
 		size = -ENOMEM;
 		goto out;
@@ -376,7 +381,7 @@ static ssize_t ramoops_pstore_read(struct pstore_record *record)
 
 out:
 	if (free_prz) {
-		kfree(prz->old_log);
+		kvfree(prz->old_log);
 		kfree(prz);
 	}
 
@@ -386,14 +391,14 @@ out:
 static size_t ramoops_write_kmsg_hdr(struct persistent_ram_zone *prz,
 				     struct pstore_record *record)
 {
-	char hdr[36]; /* "===="(4), %lld(20), "."(1), %06lu(6), "-%c\n"(3) */
+	char hdr[RAMOOPS_KERNMSG_HDR_SIZE];
 	size_t len;
 
 	len = scnprintf(hdr, sizeof(hdr),
-		RAMOOPS_KERNMSG_HDR "%lld.%06lu-%c\n",
-		(time64_t)record->time.tv_sec,
-		record->time.tv_nsec / 1000,
-		record->compressed ? 'C' : 'D');
+			RAMOOPS_KERNMSG_HDR "%lld.%06lu-%c\n",
+			(time64_t)record->time.tv_sec,
+			record->time.tv_nsec / 1000,
+			record->compressed ? 'C' : 'D');
 	persistent_ram_write(prz, hdr, len);
 
 	return len;
@@ -556,7 +561,9 @@ static void ramoops_free_przs(struct ramoops_context *cxt)
 			persistent_ram_free(cxt->dprzs[i]);
 
 		kfree(cxt->dprzs);
+		cxt->dprzs = NULL;
 		cxt->max_dump_cnt = 0;
+		cxt->dump_write_cnt = 0;
 	}
 
 	/* Free ftrace PRZs */
@@ -564,8 +571,13 @@ static void ramoops_free_przs(struct ramoops_context *cxt)
 		for (i = 0; i < cxt->max_ftrace_cnt; i++)
 			persistent_ram_free(cxt->fprzs[i]);
 		kfree(cxt->fprzs);
+		cxt->fprzs = NULL;
 		cxt->max_ftrace_cnt = 0;
 	}
+	cxt->cprz = NULL;
+	cxt->mprz = NULL;
+	cxt->pstore.buf = NULL;
+	cxt->pstore.data = NULL;
 }
 
 static int ramoops_init_przs(const char *name,
@@ -807,9 +819,9 @@ static int ramoops_probe(struct platform_device *pdev)
 	 * Only a single ramoops area allowed at a time, so fail extra
 	 * probes.
 	 */
-	if (cxt->max_dump_cnt) {
+	if (cxt->pstore.data) {
 		pr_err("already initialized\n");
-		goto fail_out;
+		return -EBUSY;
 	}
 
 	if (dev_of_node(dev) && !pdata) {
@@ -856,6 +868,11 @@ static int ramoops_probe(struct platform_device *pdev)
 	cxt->ecc_info = pdata->ecc_info;
 
 	paddr = cxt->phys_addr;
+
+	if (cxt->console_size > cxt->size ||
+	    cxt->ftrace_size > cxt->size - cxt->console_size ||
+	    cxt->pmsg_size > cxt->size - cxt->console_size - cxt->ftrace_size)
+		return -EINVAL;
 
 	dump_mem_sz = cxt->size - cxt->console_size - cxt->ftrace_size
 			- cxt->pmsg_size;
@@ -905,14 +922,18 @@ static int ramoops_probe(struct platform_device *pdev)
 	if (cxt->pmsg_size)
 		cxt->pstore.flags |= PSTORE_FLAGS_PMSG;
 
-	/*
-	 * Since bufsize is only used for dmesg crash dumps, it
-	 * must match the size of the dprz record (after PRZ header
-	 * and ECC bytes have been accounted for).
-	 */
 	if (cxt->pstore.flags & PSTORE_FLAGS_DMESG) {
-		cxt->pstore.bufsize = cxt->dprzs[0]->buffer_size;
-		cxt->pstore.buf = kzalloc(cxt->pstore.bufsize, GFP_KERNEL);
+		/*
+		 * Reserve the timestamp before compression: a truncated
+		 * compressed stream cannot be recovered on the next boot.
+		 */
+		if (cxt->dprzs[0]->buffer_size <= RAMOOPS_KERNMSG_HDR_SIZE) {
+			err = -EINVAL;
+			goto fail_clear;
+		}
+		cxt->pstore.bufsize = cxt->dprzs[0]->buffer_size -
+				      RAMOOPS_KERNMSG_HDR_SIZE;
+		cxt->pstore.buf = kvzalloc(cxt->pstore.bufsize, GFP_KERNEL);
 		if (!cxt->pstore.buf) {
 			pr_err("cannot allocate pstore crash dump buffer\n");
 			err = -ENOMEM;
@@ -947,7 +968,7 @@ static int ramoops_probe(struct platform_device *pdev)
 	return 0;
 
 fail_buf:
-	kfree(cxt->pstore.buf);
+	kvfree(cxt->pstore.buf);
 fail_clear:
 	cxt->pstore.bufsize = 0;
 	persistent_ram_free(cxt->mprz);
@@ -966,7 +987,7 @@ static int ramoops_remove(struct platform_device *pdev)
 
 	pstore_unregister(&cxt->pstore);
 
-	kfree(cxt->pstore.buf);
+	kvfree(cxt->pstore.buf);
 	cxt->pstore.bufsize = 0;
 
 	persistent_ram_free(cxt->mprz);
@@ -996,6 +1017,13 @@ static inline void ramoops_unregister_dummy(void)
 	dummy = NULL;
 }
 
+static int __init ramoops_param_max_reason(void)
+{
+	if (ramoops_max_reason >= 0)
+		return ramoops_max_reason;
+	return ramoops_dump_oops ? KMSG_DUMP_OOPS : KMSG_DUMP_PANIC;
+}
+
 static void __init ramoops_register_dummy(void)
 {
 	struct ramoops_platform_data pdata;
@@ -1018,16 +1046,7 @@ static void __init ramoops_register_dummy(void)
 	pdata.console_size = ramoops_console_size;
 	pdata.ftrace_size = ramoops_ftrace_size;
 	pdata.pmsg_size = ramoops_pmsg_size;
-	/* If "max_reason" is set, its value has priority over "dump_oops". */
-	if (ramoops_max_reason >= 0)
-		pdata.max_reason = ramoops_max_reason;
-	/* Otherwise, if "dump_oops" is set, parse it into "max_reason". */
-	else if (ramoops_dump_oops != -1)
-		pdata.max_reason = ramoops_dump_oops ? KMSG_DUMP_OOPS
-						     : KMSG_DUMP_PANIC;
-	/* And if neither are explicitly set, use the default. */
-	else
-		pdata.max_reason = KMSG_DUMP_OOPS;
+	pdata.max_reason = ramoops_param_max_reason();
 	pdata.flags = RAMOOPS_FLAG_FTRACE_PER_CPU;
 
 	/*
@@ -1045,6 +1064,61 @@ static void __init ramoops_register_dummy(void)
 		ramoops_unregister_dummy();
 	}
 }
+
+struct ramoops_platform_data ramoops_data;
+
+static struct platform_device ramoops_dev  = {
+	.name = "ramoops",
+	.dev = {
+		.platform_data = &ramoops_data,
+	},
+};
+
+static int __init ramoops_memreserve(char *p)
+{
+	unsigned long size;
+
+	if (!p || ramoops_data.mem_size)
+		return -EINVAL;
+
+	size = memparse(p, &p) & PAGE_MASK;
+	if (*p || !size)
+		return -EINVAL;
+
+	ramoops_data.mem_address = 0xB0000000;
+	if (memblock_reserve(ramoops_data.mem_address, size)) {
+		pr_err("failed to reserve ramoops memory\n");
+		return -ENOMEM;
+	}
+	ramoops_data.mem_size = size;
+	ramoops_data.console_size = size / 2;
+	if (size == SZ_4M) {
+		/* Two crash records, then the console and Android pmsg. */
+		ramoops_data.record_size = SZ_512K;
+		ramoops_data.pmsg_size = SZ_1M;
+	} else {
+		ramoops_data.pmsg_size = size / 2;
+	}
+
+	pr_info("msm_reserve_ramoops_memory addr=%llx,size=%lx\n",
+		ramoops_data.mem_address, ramoops_data.mem_size);
+	pr_info("msm_reserve_ramoops_memory record_size=%lx,ftrace_size=%lx\n",
+		ramoops_data.record_size, ramoops_data.ftrace_size);
+
+	return 0;
+}
+early_param("ramoops_memreserve", ramoops_memreserve);
+
+static int __init msm_register_ramoops_device(void)
+{
+	if (!ramoops_data.mem_size)
+		return 0;
+
+	/* Module parameters are not available at early_param time. */
+	ramoops_data.max_reason = ramoops_param_max_reason();
+	return platform_device_register(&ramoops_dev);
+}
+core_initcall(msm_register_ramoops_device);
 
 static int __init ramoops_init(void)
 {

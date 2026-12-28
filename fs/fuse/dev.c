@@ -453,7 +453,7 @@ static void request_wait_answer(struct fuse_conn *fc, struct fuse_req *req)
 
 	if (!fc->no_interrupt) {
 		/* Any signal may interrupt this */
-		err = wait_event_interruptible(req->waitq,
+		err = wait_event_freezable_unsafe(req->waitq,
 					test_bit(FR_FINISHED, &req->flags));
 		if (!err)
 			return;
@@ -1091,7 +1091,7 @@ static int fuse_copy_args(struct fuse_copy_state *cs, unsigned numargs,
 
 static int forget_pending(struct fuse_iqueue *fiq)
 {
-	return fiq->forget_list_head.next != NULL;
+	return READ_ONCE(fiq->forget_list_head.next) != NULL;
 }
 
 static int request_pending(struct fuse_iqueue *fiq)
@@ -1143,16 +1143,16 @@ static struct fuse_forget_link *dequeue_forget(struct fuse_iqueue *fiq,
 					       unsigned max,
 					       unsigned *countp)
 {
-	struct fuse_forget_link *head = fiq->forget_list_head.next;
+	struct fuse_forget_link *head = READ_ONCE(fiq->forget_list_head.next);
 	struct fuse_forget_link **newhead = &head;
 	unsigned count;
 
 	for (count = 0; *newhead != NULL && count < max; count++)
 		newhead = &(*newhead)->next;
 
-	fiq->forget_list_head.next = *newhead;
+	WRITE_ONCE(fiq->forget_list_head.next, *newhead);
 	*newhead = NULL;
-	if (fiq->forget_list_head.next == NULL)
+	if (READ_ONCE(fiq->forget_list_head.next) == NULL)
 		fiq->forget_list_tail = &fiq->forget_list_head;
 
 	if (countp != NULL)
