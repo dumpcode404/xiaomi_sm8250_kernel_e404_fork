@@ -23,6 +23,12 @@ jobs:
   build:
     runs-on: ubuntu-24.04
 
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 4G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+
     steps:
       - name: Clone Kernel Source
         run: |
@@ -64,6 +70,26 @@ jobs:
             binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi \
             binutils-arm-linux-gnueabi
+
+      # ccache only pays off across runs if the cache directory survives
+      # the runner, so restore it before building and let actions/cache
+      # save it back afterwards. The key carries the run id so every run
+      # saves its updated cache; restore-keys picks up the newest cache
+      # for this branch, falling back to any munch cache.
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-munch-${{ github.event.inputs.kernel_branch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-munch-${{ github.event.inputs.kernel_branch }}-
+            ccache-munch-
+
+      - name: Setup ccache
+        run: |
+          ccache --max-size="${CCACHE_MAXSIZE}"
+          ccache --zero-stats
+          ccache --show-config | grep -E '^(cache_dir|max_size|sloppiness)'
 
       - name: Download Neutron Clang
         run: |
@@ -146,12 +172,16 @@ jobs:
 
           make -j$(nproc) \
             O=out \
-            CC=clang \
+            CC="ccache clang" \
             LLVM=1 \
             LLVM_IAS=1 \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+
+      - name: ccache stats
+        if: always()
+        run: ccache --show-stats
 
       - name: Verify Debug Artifacts
         working-directory: kernel
