@@ -89,7 +89,7 @@ jobs:
         run: |
           ccache --max-size="${CCACHE_MAXSIZE}"
           ccache --zero-stats
-          ccache --show-config | grep -E '^(cache_dir|max_size|sloppiness)'
+          ccache --show-config | grep -E '(cache_dir|max_size|sloppiness) =' || true
 
       - name: Download Neutron Clang
         run: |
