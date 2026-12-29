@@ -147,7 +147,7 @@ TRACE_EVENT(workqueue_cpu_intensive,
 	TP_fast_assign(
 		__entry->work		= work;
 		__entry->function	= function;
-		__assign_str(workqueue);
+		__assign_str(workqueue, pwq->wq->name);
 		__entry->cpu		= pwq->pool->cpu;
 		__entry->duration_us	= duration_us;
 	),
@@ -178,7 +178,7 @@ TRACE_EVENT(workqueue_mayday,
 	),
 
 	TP_fast_assign(
-		__assign_str(workqueue);
+		__assign_str(workqueue, pwq->wq->name);
 		__entry->pool_id	= pwq->pool->id;
 		__entry->cpu		= pwq->pool->cpu;
 		__entry->nr_active	= pwq->nr_active;
@@ -215,7 +215,7 @@ TRACE_EVENT(workqueue_rescued,
 	TP_fast_assign(
 		__entry->work		= work;
 		__entry->function	= function;
-		__assign_str(workqueue);
+		__assign_str(workqueue, pwq->wq->name);
 		__entry->cpu		= pwq->pool->cpu;
 	),
 
