@@ -2018,6 +2018,26 @@ replay:
 	kfree(replay);
 }
 
+static void abort_dispatch_q(struct kgsl_device *device,
+		struct adreno_dispatcher_drawqueue *dispatch_q)
+{
+	unsigned int ptr = dispatch_q->head;
+
+	while (ptr != dispatch_q->tail) {
+		struct kgsl_drawobj_cmd *cmdobj = dispatch_q->cmd_q[ptr];
+		struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
+
+		mark_guilty_context(device, drawobj->context->id);
+		adreno_drawctxt_invalidate(device, drawobj->context);
+		kgsl_drawobj_destroy(drawobj);
+		dispatch_q->cmd_q[ptr] = NULL;
+		ptr = DRAWQUEUE_NEXT(ptr, ADRENO_DISPATCH_DRAWQUEUE_SIZE);
+	}
+
+	WRITE_ONCE(dispatch_q->inflight, 0);
+	dispatch_q->head = dispatch_q->tail = 0;
+}
+
 static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -2198,8 +2218,23 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 
 	mutex_unlock(&device->mutex);
 
-	/* If adreno_reset() fails then what hope do we have for the future? */
-	BUG_ON(ret);
+	if (ret) {
+		dev_err(device->dev, "GPU reset failed: %d\n", ret);
+
+		/*
+		 * The GPU reset handler left the device in SLUMBER so the next
+		 * wakeup can retry initialization. Drop the batches that could
+		 * not be recovered and invalidate their contexts instead of
+		 * panicking the kernel.
+		 */
+		atomic_set(&dispatcher->fault, 0);
+		clear_bit(ADRENO_DEVICE_FAULT, &adreno_dev->priv);
+		FOR_EACH_RINGBUFFER(adreno_dev, rb, i)
+			abort_dispatch_q(device, &(rb->dispatch_q));
+
+		atomic_add(halt, &adreno_dev->halt);
+		return 1;
+	}
 
 	/* if any other fault got in until reset then ignore */
 	atomic_set(&dispatcher->fault, 0);

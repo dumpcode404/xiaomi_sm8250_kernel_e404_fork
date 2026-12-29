@@ -1175,8 +1175,14 @@ static int a6xx_reset(struct kgsl_device *device, int fault)
 	clear_bit(ADRENO_DEVICE_STARTED, &adreno_dev->priv);
 
 	ret = adreno_start(device, 0);
-	if (ret)
+	if (ret) {
+		dev_err(device->dev, "GPU start failed during reset: %d\n", ret);
+
+		/* Restore power flags and reset the GMU for the next wakeup */
+		device->pwrctrl.ctrl_flags = flags;
+		kgsl_pwrctrl_change_state(device, KGSL_STATE_SLUMBER);
 		return ret;
+	}
 
 	kgsl_pwrctrl_change_state(device, KGSL_STATE_ACTIVE);
 
