@@ -30,6 +30,7 @@
 #include <linux/psi.h>
 #include <linux/uio.h>
 #include <linux/sched/task.h>
+#include <linux/freezer.h>
 #include <asm/pgtable.h>
 
 static struct bio *get_swap_bio(gfp_t gfp_flags,
@@ -250,8 +251,8 @@ bad_bmap:
 
 /*
  * Number of pages each kcompressd thread may have queued. 0 stops queueing
- * new pages, so kswapd compresses them itself. E404: default 0 until the
- * async swap_writepage()/reclaim contract is fixed.
+ * new pages, so kswapd compresses them itself. Opt-in via vm.kcompressd,
+ * default off.
  */
 int vm_kcompressd __read_mostly;
 
@@ -386,6 +387,29 @@ static bool swap_sched_async_compress(struct page *page)
 	    !(READ_ONCE(sis->bdev->bd_disk->flags) & GENHD_FL_COMPRESSED_RAM))
 		return false;
 
+	/*
+	 * bdev_write_page() expects a page that is not under writeback.
+	 * The queue marks pages writeback before enqueueing (below), so
+	 * only queue for devices without rw_page, where the worker always
+	 * takes the bio path in __swap_writepage().
+	 */
+	if (sis->bdev->bd_disk->fops->rw_page)
+		return false;
+
+	/*
+	 * Mark the page writeback and take a reference before it becomes
+	 * visible in the fifo. The page stays locked while queued: lock
+	 * ownership transfers from kswapd to the worker, which runs
+	 * __swap_writepage() on the locked page. Unlocking here would
+	 * let swapoff/migration take the lock and then wait for this
+	 * writeback while the worker waits for the lock. With the page
+	 * locked and under writeback, reclaim putbacks it untouched,
+	 * fault-in and swapoff wait on the lock, and nobody can free,
+	 * rewrite or requeue it behind the worker.
+	 */
+	set_page_writeback(page);
+	get_page(page);
+
 	start_hid = (unsigned int)atomic_inc_return(&rr_cursor) %
 		    MAX_KCOMPRESSD_THREADS;
 	for (i = 0; i < MAX_KCOMPRESSD_THREADS; i++) {
@@ -411,6 +435,9 @@ static bool swap_sched_async_compress(struct page *page)
 		}
 	}
 
+	/* No queue took the page; it is still locked by kswapd. */
+	end_page_writeback(page);
+	put_page(page);
 	kcompressd_account_store(pgdat, 0, false, false);
 	return false;
 }
@@ -439,12 +466,40 @@ int swap_writepage(struct page *page, struct writeback_control *wbc)
 	 * of both file and anon pages, try to do compression async
 	 * if possible
 	 */
+	/*
+	 * On success the page is queued locked and under writeback;
+	 * reclaim's PAGE_SUCCESS/keep path putbacks it without unlocking,
+	 * and the kcompressd worker completes the write exactly once.
+	 */
 	if (swap_sched_async_compress(page))
 		return 0;
 
 	ret = __swap_writepage(page, wbc, end_swap_bio_write);
 out:
 	return ret;
+}
+
+/*
+ * Complete one queued page. It arrives locked and under writeback (see
+ * swap_sched_async_compress()); __swap_writepage() unlocks it and the
+ * bio completion ends the writeback, exactly as on the synchronous
+ * path. The queue reference only has to keep the page alive until the
+ * bio is submitted.
+ */
+static void kcompressd_write_page(struct page *page,
+				  struct writeback_control *wbc)
+{
+	VM_BUG_ON_PAGE(!PageLocked(page), page);
+	VM_BUG_ON_PAGE(!PageWriteback(page), page);
+	if (unlikely(!PageSwapCache(page))) {
+		/* Cannot happen while the queue holds the lock. */
+		end_page_writeback(page);
+		unlock_page(page);
+		put_page(page);
+		return;
+	}
+	__swap_writepage(page, wbc, end_swap_bio_write);
+	put_page(page);
 }
 
 static int kcompressd(void *p)
@@ -462,8 +517,18 @@ static int kcompressd(void *p)
 	};
 
 	/*
+	 * Like kswapd, the worker allocates in the zram write path and
+	 * must not recurse into direct reclaim and wait on pages queued
+	 * to itself. Deliberately no PF_KSWAPD: current_is_kswapd()
+	 * gates queueing and reclaim throttling on being the node
+	 * kswapd, which this thread is not.
+	 */
+	current->flags |= PF_MEMALLOC | PF_SWAPWRITE;
+	set_freezable();
+
+	/*
 	 * Drain the queue even after kthread_should_stop(): every queued
-	 * page is PageLocked by reclaim and must go through
+	 * page is PageLocked and under writeback and must go through
 	 * __swap_writepage() exactly once, otherwise it stays locked on
 	 * the LRU forever. No new items can arrive once kswapd is
 	 * stopped, which kswapd_stop() guarantees before stopping us.
@@ -472,19 +537,21 @@ static int kcompressd(void *p)
 	       !kfifo_is_empty(&pgdat->kcompress_fifo[hid])) {
 		wait_event_interruptible(pgdat->kcompressd_wait[hid],
 				!kfifo_is_empty(&pgdat->kcompress_fifo[hid]) ||
-				kthread_should_stop());
+				kthread_should_stop() ||
+				freezing(current));
+		try_to_freeze();
 
 		while (!kfifo_is_empty(&pgdat->kcompress_fifo[hid])) {
 			if (kfifo_out(&pgdat->kcompress_fifo[hid],
 				      &page, sizeof(page))) {
-				__swap_writepage(page, &wbc,
-						 end_swap_bio_write);
+				kcompressd_write_page(page, &wbc);
 				kcompressd_account_worker(pgdat);
 				cond_resched();
 			}
 		}
 	}
 
+	current->flags &= ~(PF_MEMALLOC | PF_SWAPWRITE);
 	kfree(kcd);
 	return 0;
 }
@@ -492,7 +559,8 @@ static int kcompressd(void *p)
 /*
  * Drain leftover queue items after the worker has stopped, e.g. pages
  * enqueued in the race window between the worker's last queue check and
- * its exit. Every queued page is PageLocked by reclaim and must complete
+ * its exit. Every queued page is PageLocked and under writeback and must
+ * complete
  * __swap_writepage() exactly once. Call only when no producer can enqueue
  * anymore (kswapd already stopped) or the entry is already detached
  * (kcompressd[hid] == NULL).
@@ -515,7 +583,7 @@ static void kcompressd_drain_queue(pg_data_t *pgdat, int hid)
 		if (!kfifo_out(&pgdat->kcompress_fifo[hid],
 				&page, sizeof(page)))
 			break;
-		__swap_writepage(page, &wbc, end_swap_bio_write);
+		kcompressd_write_page(page, &wbc);
 		kcompressd_account_worker(pgdat);
 		cond_resched();
 	}
@@ -662,6 +730,14 @@ int __swap_writepage(struct page *page, struct writeback_control *wbc,
 	bio = get_swap_bio(GFP_NOIO, page, end_write_func);
 	if (bio == NULL) {
 		set_page_dirty(page);
+		/*
+		 * A page queued to kcompressd arrives already under
+		 * writeback; end it here, while the page is still
+		 * locked, or it would stay under writeback forever.
+		 * Synchronous callers have not set writeback yet.
+		 */
+		if (PageWriteback(page))
+			end_page_writeback(page);
 		unlock_page(page);
 		ret = -ENOMEM;
 		goto out;
