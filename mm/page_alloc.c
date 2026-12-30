@@ -2961,21 +2961,28 @@ bool decay_pcp_high(struct zone *zone, struct per_cpu_pages *pcp)
 	 * this runs in process context, so an IRQ or a preempting task
 	 * on this CPU may have consumed PCP pages since the last batch.
 	 */
-	for (;;) {
+	/*
+	 * Cap the drain per call (MM-21): after a manual->auto
+	 * fraction toggle the backlog can be huge, and draining it
+	 * all here is a latency spike. todo stays true so the
+	 * vmstat worker comes back for the rest.
+	 */
+	for (to_drain = 0; to_drain < 4; to_drain++) {
 		unsigned long flags;
-		int to_drain_batched;
+		int nr_drain, to_drain_batched;
 
 		local_irq_save(flags);
-		to_drain = pcp->count - READ_ONCE(pcp->high);
-		if (to_drain <= 0) {
+		nr_drain = pcp->count - READ_ONCE(pcp->high);
+		if (nr_drain <= 0) {
 			local_irq_restore(flags);
 			break;
 		}
 
-		to_drain_batched = min(to_drain, batch);
+		to_drain_batched = min(nr_drain, batch);
 		free_pcppages_bulk(zone, to_drain_batched, pcp, 0);
 		local_irq_restore(flags);
 		todo = true;
+		cond_resched();
 	}
 
 	return todo;
@@ -4001,10 +4008,22 @@ retry:
 		 * premature page reclaiming.  Detection is done here to
 		 * avoid to do that in hotter free path.
 		 */
-		if (test_bit(ZONE_BELOW_HIGH, &zone->flags))
-			goto check_alloc_wmark;
-
 		mark = high_wmark_pages(zone);
+		if (test_bit(ZONE_BELOW_HIGH, &zone->flags)) {
+			/*
+			 * Re-check: the flag otherwise sticks for hours
+			 * after pressure passes, keeping PCP throttled
+			 * at high_min (MM-15).
+			 */
+			if (zone_watermark_fast(zone, order, mark,
+						ac_classzone_idx(ac),
+						alloc_flags)) {
+				clear_bit(ZONE_BELOW_HIGH, &zone->flags);
+				goto try_this_zone;
+			}
+			goto check_alloc_wmark;
+		}
+
 		if (zone_watermark_fast(zone, order, mark,
 					ac_classzone_idx(ac), alloc_flags))
 			goto try_this_zone;
@@ -6639,6 +6658,8 @@ static void pageset_set_high_and_batch(struct zone *zone,
 		batch = max(1UL, high / 4);
 		if ((high / 4) > (PAGE_SHIFT * 8))
 			batch = PAGE_SHIFT * 8;
+		/* fraction=8 must not pin ~1GB per CPU in PCP (MM-12). */
+		high = min(high, (unsigned long)batch << 7);
 
 		/*
 		 * PCP high is tuned manually, disable auto-tuning via
@@ -8384,7 +8405,20 @@ int min_free_kbytes_sysctl_handler(struct ctl_table *table, int write,
 		return rc;
 
 	if (write) {
-		user_min_free_kbytes = min_free_kbytes;
+		int *val = table->data;
+		unsigned long max_kbytes =
+			(totalram_pages >> 2) << (PAGE_SHIFT - 10);
+
+		/*
+		 * A wrong-unit tuning write (hundreds of MB/GB)
+		 * pushes WMARK_HIGH above the zone and wedges the
+		 * node in direct reclaim/OOM. Clamp to RAM/4 (MM-12).
+		 */
+		if (*val > (int)max_kbytes)
+			*val = max_kbytes;
+		/* extra_free writes must not pin min_free (MM-19). */
+		if (val == &min_free_kbytes)
+			user_min_free_kbytes = min_free_kbytes;
 		setup_per_zone_wmarks();
 	}
 	return 0;
@@ -8486,8 +8520,12 @@ int sysctl_min_slab_ratio_sysctl_handler(struct ctl_table *table, int write,
 int lowmem_reserve_ratio_sysctl_handler(struct ctl_table *table, int write,
 		void *buffer, size_t *length, loff_t *ppos)
 {
-	proc_dointvec_minmax(table, write, buffer, length, ppos);
-	setup_per_zone_lowmem_reserve();
+	int rc = proc_dointvec_minmax(table, write, buffer, length, ppos);
+
+	if (rc)
+		return rc;
+	if (write)
+		setup_per_zone_lowmem_reserve();
 	return 0;
 }
 

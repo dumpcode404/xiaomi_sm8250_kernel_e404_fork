@@ -1803,7 +1803,9 @@ static long wb_writeback(struct bdi_writeback *wb,
 		 * safe.
 		 */
 		if (work->for_kupdate) {
-			dirtied_before = jiffies - (30 * HZ);
+			/* dirty_expire_centisecs, not a hardcoded 30s. */
+			dirtied_before = jiffies -
+				msecs_to_jiffies(dirty_expire_interval * 10);
 		} else if (work->for_background)
 			dirtied_before = jiffies;
 

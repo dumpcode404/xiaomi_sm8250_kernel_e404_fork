@@ -1971,7 +1971,7 @@ int dirty_writeback_centisecs_handler(struct ctl_table *table, int write,
 	unsigned int old_interval = dirty_writeback_interval;
 	int ret;
 
-	ret = proc_dointvec(table, write, buffer, length, ppos);
+	ret = proc_dointvec_minmax(table, write, buffer, length, ppos);
 
 	/*
 	 * Writing 0 to dirty_writeback_interval will disable periodic writeback

@@ -31,7 +31,8 @@ struct folio {
 
 static inline struct folio *page_folio(struct page *page)
 {
-	return (struct folio *)page;
+	/* Shim is order-0 only; never hand back a tail page folio. */
+	return (struct folio *)compound_head(page);
 }
 
 static inline struct page *folio_page(struct folio *folio, unsigned long n)
@@ -41,7 +42,10 @@ static inline struct page *folio_page(struct folio *folio, unsigned long n)
 
 static inline struct folio *folio_alloc(gfp_t gfp, unsigned int order)
 {
-	struct page *page = alloc_pages(gfp, order);
+	struct page *page;
+
+	VM_BUG_ON(order);
+	page = alloc_pages(gfp, order);
 
 	return page ? page_folio(page) : NULL;
 }
@@ -58,6 +62,7 @@ static inline void *folio_address(struct folio *folio)
 
 static inline void *kmap_local_folio(struct folio *folio, size_t offset)
 {
+	VM_BUG_ON(offset >= PAGE_SIZE);
 	return kmap_atomic(&folio->page) + offset;
 }
 

@@ -535,6 +535,47 @@ void mem_cgroup_update_lru_size(struct lruvec *lruvec, enum lru_list lru,
 unsigned long mem_cgroup_node_nr_lru_pages(struct mem_cgroup *memcg,
 					   int nid, unsigned int lru_mask);
 
+#ifdef CONFIG_LRU_GEN
+/*
+ * MGLRU pages never update lru_zone_size (only node/zone counters),
+ * so derive the per-memcg size from lrugen.nr_pages: the youngest
+ * MIN_NR_GENS generations count as active, the rest inactive,
+ * matching lru_gen_is_active(). Legacy/unevictable pages still use
+ * lru_zone_size and are added by the callers below.
+ */
+static inline unsigned long
+mem_cgroup_lrugen_zone_size(struct lruvec *lruvec, enum lru_list lru, int zid)
+{
+	struct lru_gen_struct *lrugen = &lruvec->lrugen;
+	unsigned long max_seq, nr_pages = 0;
+	int gen, type;
+
+	if (!READ_ONCE(lrugen->enabled) || lru == LRU_UNEVICTABLE)
+		return 0;
+
+	type = is_file_lru(lru);
+	max_seq = READ_ONCE(lrugen->max_seq);
+	for (gen = 0; gen < MAX_NR_GENS; gen++) {
+		bool active = gen == (int)(max_seq % MAX_NR_GENS) ||
+			      gen == (int)((max_seq - 1) % MAX_NR_GENS);
+		long val;
+
+		if (active != is_active_lru(lru))
+			continue;
+		val = atomic_long_read(&lrugen->nr_pages[gen][type][zid]);
+		if (val > 0)
+			nr_pages += val;
+	}
+	return nr_pages;
+}
+#else
+static inline unsigned long
+mem_cgroup_lrugen_zone_size(struct lruvec *lruvec, enum lru_list lru, int zid)
+{
+	return 0;
+}
+#endif
+
 static inline
 unsigned long mem_cgroup_get_lru_size(struct lruvec *lruvec, enum lru_list lru)
 {
@@ -548,6 +589,7 @@ unsigned long mem_cgroup_get_lru_size(struct lruvec *lruvec, enum lru_list lru)
 
 		if (val > 0)
 			nr_pages += val;
+		nr_pages += mem_cgroup_lrugen_zone_size(lruvec, lru, zid);
 	}
 	return nr_pages;
 }
@@ -562,9 +604,9 @@ unsigned long mem_cgroup_get_zone_lru_size(struct lruvec *lruvec,
 	mz = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
 	val = READ_ONCE(mz->lru_zone_size[zone_idx][lru]);
 	if (WARN_ON_ONCE(val < 0))
-		return 0;
+		val = 0;
 
-	return val;
+	return val + mem_cgroup_lrugen_zone_size(lruvec, lru, zone_idx);
 }
 
 void mem_cgroup_handle_over_high(void);

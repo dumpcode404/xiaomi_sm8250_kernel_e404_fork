@@ -369,8 +369,13 @@ struct vm_area_struct *vm_area_dup(struct vm_area_struct *orig)
 {
 	struct vm_area_struct *new = kmem_cache_alloc(vm_area_cachep, GFP_KERNEL);
 
+	if (!new)
+		return NULL;
+
 	/* vm_flags is const, so a struct assignment is not allowed */
 	memcpy(new, orig, sizeof(*new));
+	/* A duplicated VMA is live, never detached from its mm. */
+	new->detached = false;
 	if (!vma_lock_alloc(new)) {
 		kmem_cache_free(vm_area_cachep, new);
 		return NULL;

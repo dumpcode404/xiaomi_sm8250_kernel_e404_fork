@@ -872,12 +872,13 @@ EXPORT_SYMBOL(get_mem_cgroup_from_mm);
  */
 struct mem_cgroup *get_mem_cgroup_from_page(struct page *page)
 {
-	struct mem_cgroup *memcg = page->mem_cgroup;
+	struct mem_cgroup *memcg;
 
 	if (mem_cgroup_disabled())
 		return NULL;
 
 	rcu_read_lock();
+	memcg = page->mem_cgroup;
 	if (!memcg || !css_tryget_online(&memcg->css))
 		memcg = root_mem_cgroup;
 	rcu_read_unlock();
@@ -1455,7 +1456,8 @@ unsigned long mem_cgroup_get_max(struct mem_cgroup *memcg)
 		swap_max = min(swap_max, (unsigned long)total_swap_pages);
 		max = min(max + swap_max, memsw_max);
 	}
-	return max;
+	/* memory.max >> RAM must not dominate OOM badness. */
+	return min(max, totalram_pages + total_swap_pages);
 }
 
 static bool mem_cgroup_out_of_memory(struct mem_cgroup *memcg, gfp_t gfp_mask,
@@ -2194,7 +2196,8 @@ static int memcg_hotplug_cpu_dead(unsigned int cpu)
 			int nid;
 			long x;
 
-			x = this_cpu_xchg(memcg->stat_cpu->count[i], 0);
+			x = xchg(per_cpu_ptr(memcg->stat_cpu, cpu)->count + i,
+				 0);
 			if (x)
 				atomic_long_add(x, &memcg->stat[i]);
 
@@ -2205,7 +2208,8 @@ static int memcg_hotplug_cpu_dead(unsigned int cpu)
 				struct mem_cgroup_per_node *pn;
 
 				pn = mem_cgroup_nodeinfo(memcg, nid);
-				x = this_cpu_xchg(pn->lruvec_stat_cpu->count[i], 0);
+				x = xchg(per_cpu_ptr(pn->lruvec_stat_cpu, cpu)
+						->count + i, 0);
 				if (x)
 					atomic_long_add(x, &pn->lruvec_stat[i]);
 			}
@@ -2214,7 +2218,8 @@ static int memcg_hotplug_cpu_dead(unsigned int cpu)
 		for (i = 0; i < NR_VM_EVENT_ITEMS; i++) {
 			long x;
 
-			x = this_cpu_xchg(memcg->stat_cpu->events[i], 0);
+			x = xchg(per_cpu_ptr(memcg->stat_cpu, cpu)->events + i,
+				 0);
 			if (x)
 				atomic_long_add(x, &memcg->events[i]);
 		}
