@@ -1222,6 +1222,7 @@ void cgroup_move_task(struct task_struct *task, struct css_set *to)
 
 int psi_show(struct seq_file *m, struct psi_group *group, enum psi_res res)
 {
+	bool update_total;
 	int full;
 	u64 now;
 
@@ -1232,8 +1233,17 @@ int psi_show(struct seq_file *m, struct psi_group *group, enum psi_res res)
 	mutex_lock(&group->avgs_lock);
 	now = sched_clock();
 	collect_percpu_times(group, PSI_AVGS, NULL);
-	if (now >= group->avg_next_update)
+	if (now >= group->avg_next_update) {
+		/*
+		 * Evaluate avg triggers before update_averages()
+		 * advances the avg_total watermark, exactly like
+		 * psi_avgs_work(); otherwise a read here steals the
+		 * sample and that period's growth is never evaluated.
+		 */
+		if (!list_empty(&group->avg_triggers))
+			update_triggers(group, now, &update_total, PSI_AVGS);
 		group->avg_next_update = update_averages(group, now);
+	}
 	mutex_unlock(&group->avgs_lock);
 
 	for (full = 0; full < 2; full++) {
@@ -1311,8 +1321,6 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group, char *buf,
 	t->state = state;
 	t->threshold = threshold_us * NSEC_PER_USEC;
 	t->win.size = window_us * NSEC_PER_USEC;
-	window_reset(&t->win, sched_clock(),
-			group->total[PSI_POLL][t->state], 0);
 
 	t->event = 0;
 	t->last_event_time = 0;
@@ -1339,6 +1347,15 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group, char *buf,
 			rcu_assign_pointer(group->rtpoll_task, task);
 		}
 
+		/*
+		 * Seed the window from the aggregator that will
+		 * evaluate this trigger, under its lock.  The two
+		 * aggregators keep independent cumulative totals, so
+		 * seeding an avg trigger from PSI_POLL (or vice versa)
+		 * makes the first growth computation garbage.
+		 */
+		window_reset(&t->win, sched_clock(),
+				group->total[PSI_POLL][t->state], 0);
 		list_add(&t->node, &group->rtpoll_triggers);
 		group->rtpoll_min_period = min(group->rtpoll_min_period,
 			div_u64(t->win.size, UPDATES_PER_WINDOW));
@@ -1349,6 +1366,8 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group, char *buf,
 	} else {
 		mutex_lock(&group->avgs_lock);
 
+		window_reset(&t->win, sched_clock(),
+				group->total[PSI_AVGS][t->state], 0);
 		list_add(&t->node, &group->avg_triggers);
 		group->avg_nr_triggers[t->state]++;
 
