@@ -87,7 +87,6 @@ struct ramoops_context {
 	struct persistent_ram_zone *mprz;	/* PMSG zone */
 	phys_addr_t phys_addr;
 	unsigned long size;
-	unsigned long dump_size;
 	unsigned int memtype;
 	size_t record_size;
 	size_t console_size;
@@ -1074,6 +1073,7 @@ static struct platform_device ramoops_dev  = {
 static int __init ramoops_memreserve(char *p)
 {
 	unsigned long size;
+	unsigned long dump_size;
 
 	if (!p || ramoops_data.mem_size)
 		return -EINVAL;
