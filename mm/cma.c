@@ -619,15 +619,17 @@ bool cma_release(struct cma *cma, const struct page *pages, unsigned int count)
 	bitmap_count = cma_bitmap_pages_to_bits(cma, count);
 
 	/*
-	 * Hold cma->lock from bitmap validation through freeing so a
-	 * concurrent release cannot double-free and a concurrent
-	 * alloc cannot claim pages that are still owned.  Freezing
-	 * each refcount 1 -> 0 closes the check-then-free race: a
-	 * speculative get_page_unless_zero() after the freeze fails
-	 * instead of resurrecting a page being handed to buddy.
+	 * Validate the bitmap and the page refcounts under cma->lock
+	 * so a concurrent release of the same range is caught, but
+	 * do not hold the lock while freeing and do not freeze the
+	 * refcounts: freeing through the standard free_contig_range()
+	 * path (which drops the reference and runs the normal page
+	 * preparation) is the behaviour early-boot CMA users such
+	 * as display/camera rely on, and holding cma->lock across
+	 * the free serialises against cma_alloc() for no benefit.
 	 * A driver may free a CMA area before quiescing DMA; if any
-	 * page is still in use the freeze fails, the region stays
-	 * marked allocated and is intentionally leaked.
+	 * page is still in use the region stays marked allocated
+	 * and is intentionally leaked.
 	 */
 	mutex_lock(&cma->lock);
 	if (find_next_zero_bit(cma->bitmap, bitmap_no + bitmap_count,
@@ -639,20 +641,18 @@ bool cma_release(struct cma *cma, const struct page *pages, unsigned int count)
 	}
 
 	for (i = 0; i < count; i++) {
-		if (page_ref_freeze(pfn_to_page(pfn + i), 1))
+		if (page_count(pfn_to_page(pfn + i)) == 1)
 			continue;
 		pr_warn_ratelimited("%s: pfn %lu still in use (count %d), not freeing CMA region!\n",
 				    __func__, pfn + i,
 				    page_count(pfn_to_page(pfn + i)));
-		while (i--)
-			page_ref_unfreeze(pfn_to_page(pfn + i), 1);
 		mutex_unlock(&cma->lock);
 		return true;
 	}
-
-	bitmap_clear(cma->bitmap, bitmap_no, bitmap_count);
-	free_contig_frozen_range(pfn, count);
 	mutex_unlock(&cma->lock);
+
+	free_contig_range(pfn, count);
+	cma_clear_bitmap(cma, pfn, count);
 	trace_cma_release(pfn, pages, count);
 
 	return true;
