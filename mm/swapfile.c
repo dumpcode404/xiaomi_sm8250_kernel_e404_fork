@@ -984,7 +984,8 @@ start_over:
 	node = numa_node_id();
 	plist_for_each_entry_safe(si, next, &swap_avail_heads[node], avail_lists[node]) {
 
-		if (sysctl_swap_ratio && !swap_ratio_off) {
+		if (sysctl_swap_ratio_enable && sysctl_swap_ratio &&
+		    !swap_ratio_off) {
 			int ret;
 
 			spin_unlock(&swap_avail_lock);

@@ -142,6 +142,10 @@ static unsigned long long_max = LONG_MAX;
 static int one_hundred = 100;
 static int two_hundred = 200;
 static int one_thousand = 1000;
+static int __maybe_unused five = 5;
+static int __maybe_unused three_thousand_six_hundred = 3600;
+static int __maybe_unused dirty_centisecs_max = 360000;
+static int __maybe_unused watermark_boost_max = 30000;
 #ifdef CONFIG_PRINTK
 static int ten_thousand = 10000;
 #endif
@@ -315,6 +319,31 @@ static int bpf_unpriv_handler(struct ctl_table *table, int write,
 #endif
 
 static struct ctl_table kern_table[];
+/*
+ * Bounded variant of proc_dointvec_jiffies: extra1/extra2 are the
+ * min/max in seconds; the stored value is in jiffies.
+ */
+static int proc_dointvec_minmax_jiffies(struct ctl_table *table, int write,
+					void *buffer, size_t *lenp,
+					loff_t *ppos)
+{
+	int secs, ret;
+	struct ctl_table tmp = {
+		.data = &secs,
+		.maxlen = sizeof(secs),
+		.mode = table->mode,
+		.extra1 = table->extra1,
+		.extra2 = table->extra2,
+	};
+
+	if (!write)
+		secs = *(int *)table->data / HZ;
+	ret = proc_dointvec_minmax(&tmp, write, buffer, lenp, ppos);
+	if (write && !ret)
+		*(int *)table->data = secs * HZ;
+	return ret;
+}
+
 static struct ctl_table vm_table[];
 static struct ctl_table fs_table[];
 static struct ctl_table debug_table[];
@@ -1540,6 +1569,8 @@ static struct ctl_table vm_table[] = {
 		.maxlen		= sizeof(sysctl_overcommit_ratio),
 		.mode		= 0644,
 		.proc_handler	= overcommit_ratio_handler,
+		.extra1		= &zero,
+		.extra2		= &one_thousand,
 	},
 	{
 		.procname	= "overcommit_kbytes",
@@ -1555,6 +1586,7 @@ static struct ctl_table vm_table[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= &zero,
+		.extra2		= &five,
 	},
 	{
 		.procname	= "dirty_background_ratio",
@@ -1569,7 +1601,7 @@ static struct ctl_table vm_table[] = {
 		.procname	= "dirty_background_bytes",
 		.data		= &dirty_background_bytes,
 		.maxlen		= sizeof(dirty_background_bytes),
-		.mode		= 0444,
+		.mode		= 0644,
 		.proc_handler	= dirty_background_bytes_handler,
 		.extra1		= &one_ul,
 	},
@@ -1586,7 +1618,7 @@ static struct ctl_table vm_table[] = {
 		.procname	= "dirty_bytes",
 		.data		= &vm_dirty_bytes,
 		.maxlen		= sizeof(vm_dirty_bytes),
-		.mode		= 0444,
+		.mode		= 0644,
 		.proc_handler	= dirty_bytes_handler,
 		.extra1		= &dirty_bytes_min,
 	},
@@ -1596,6 +1628,8 @@ static struct ctl_table vm_table[] = {
 		.maxlen		= sizeof(dirty_writeback_interval),
 		.mode		= 0644,
 		.proc_handler	= dirty_writeback_centisecs_handler,
+		.extra1		= &zero,
+		.extra2		= &dirty_centisecs_max,
 	},
 	{
 		.procname	= "dirty_expire_centisecs",
@@ -1604,6 +1638,7 @@ static struct ctl_table vm_table[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= &zero,
+		.extra2		= &dirty_centisecs_max,
 	},
 	{
 		.procname	= "dirtytime_expire_seconds",
@@ -1721,7 +1756,12 @@ static struct ctl_table vm_table[] = {
 		.procname	= "defrag_mode",
 		.data		= &defrag_mode,
 		.maxlen		= sizeof(int),
-		.mode		= 0644,
+		/*
+		 * E404: read-only (Batch B, MM-20). Without
+		 * ZONE_DMA32 the allocator side is a no-op while
+		 * the reclaim/compaction costs still apply.
+		 */
+		.mode		= 0444,
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= &zero,
 		.extra2		= &one,
@@ -1739,8 +1779,8 @@ static struct ctl_table vm_table[] = {
 		.procname	= "compact_unevictable_allowed",
 		.data		= &sysctl_compact_unevictable_allowed,
 		.maxlen		= sizeof(int),
-		.mode		= 0444,
-		.proc_handler	= proc_dointvec,
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= &zero,
 		.extra2		= &one,
 	},
@@ -1761,6 +1801,7 @@ static struct ctl_table vm_table[] = {
 		.mode		= 0644,
 		.proc_handler	= watermark_boost_factor_sysctl_handler,
 		.extra1		= &zero,
+		.extra2		= &watermark_boost_max,
 	},
 	{
 		.procname	= "watermark_scale_factor",
@@ -1822,7 +1863,9 @@ static struct ctl_table vm_table[] = {
 		.data		= &laptop_mode,
 		.maxlen		= sizeof(laptop_mode),
 		.mode		= 0644,
-		.proc_handler	= proc_dointvec_jiffies,
+		.proc_handler	= proc_dointvec_minmax_jiffies,
+		.extra1		= &zero,
+		.extra2		= &three_thousand_six_hundred,
 	},
 	{
 		.procname	= "block_dump",
@@ -1837,8 +1880,9 @@ static struct ctl_table vm_table[] = {
 		.data		= &sysctl_vfs_cache_pressure,
 		.maxlen		= sizeof(sysctl_vfs_cache_pressure),
 		.mode		= 0644,
-		.proc_handler	= proc_dointvec,
+		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= &zero,
+		.extra2		= &one_thousand,
 	},
 #ifdef HAVE_ARCH_PICK_MMAP_LAYOUT
 	{
@@ -1884,7 +1928,9 @@ static struct ctl_table vm_table[] = {
 		.data		= &sysctl_stat_interval,
 		.maxlen		= sizeof(sysctl_stat_interval),
 		.mode		= 0644,
-		.proc_handler	= proc_dointvec_jiffies,
+		.proc_handler	= proc_dointvec_minmax_jiffies,
+		.extra1		= &one,
+		.extra2		= &three_thousand_six_hundred,
 	},
 	{
 		.procname	= "stat_refresh",
@@ -2002,6 +2048,8 @@ static struct ctl_table vm_table[] = {
 		.maxlen		= sizeof(sysctl_swap_ratio),
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &one_hundred,
 	},
 	{
 		.procname	= "swap_ratio_enable",
@@ -2009,6 +2057,8 @@ static struct ctl_table vm_table[] = {
 		.maxlen		= sizeof(sysctl_swap_ratio_enable),
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &one,
 	},
 #endif
 #ifdef CONFIG_USERFAULTFD

@@ -585,7 +585,7 @@ int overcommit_ratio_handler(struct ctl_table *table, int write, void *buffer,
 {
 	int ret;
 
-	ret = proc_dointvec(table, write, buffer, lenp, ppos);
+	ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
 	if (ret == 0 && write)
 		sysctl_overcommit_kbytes = 0;
 	return ret;
