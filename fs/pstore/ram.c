@@ -87,6 +87,7 @@ struct ramoops_context {
 	struct persistent_ram_zone *mprz;	/* PMSG zone */
 	phys_addr_t phys_addr;
 	unsigned long size;
+	unsigned long dump_size;
 	unsigned int memtype;
 	size_t record_size;
 	size_t console_size;
@@ -1087,19 +1088,32 @@ static int __init ramoops_memreserve(char *p)
 		return -ENOMEM;
 	}
 	ramoops_data.mem_size = size;
-	ramoops_data.console_size = size / 2;
-	if (size == SZ_4M) {
-		/* Two crash records, then the console and Android pmsg. */
-		ramoops_data.record_size = SZ_512K;
-		ramoops_data.pmsg_size = SZ_1M;
-	} else {
-		ramoops_data.pmsg_size = size / 2;
-	}
+	/*
+	 * Console takes half the region (capped at the 2 MiB log
+	 * buffer), pmsg a quarter (capped at 1 MiB) but only when
+	 * its frontend is built in, and the rest is split into
+	 * 512 KiB crash records.  This keeps the legacy 4 MiB
+	 * layout with PSTORE_PMSG (2 records, 2 MiB console,
+	 * 1 MiB pmsg); without pmsg the first two records and the
+	 * console size are unchanged and the former pmsg area
+	 * becomes records 2 and 3.  Smaller reservations now get
+	 * crash records instead of console/pmsg only.
+	 */
+	ramoops_data.console_size =
+		min_t(unsigned long, rounddown_pow_of_two(size / 2), SZ_2M);
+	if (IS_ENABLED(CONFIG_PSTORE_PMSG))
+		ramoops_data.pmsg_size =
+			min_t(unsigned long,
+			      rounddown_pow_of_two(size / 4), SZ_1M);
+	dump_size = size - ramoops_data.console_size -
+		    ramoops_data.pmsg_size;
+	ramoops_data.record_size = min_t(unsigned long, dump_size, SZ_512K);
 
 	pr_info("msm_reserve_ramoops_memory addr=%llx,size=%lx\n",
 		ramoops_data.mem_address, ramoops_data.mem_size);
-	pr_info("msm_reserve_ramoops_memory record_size=%lx,ftrace_size=%lx\n",
-		ramoops_data.record_size, ramoops_data.ftrace_size);
+	pr_info("msm_reserve_ramoops_memory record_size=%lx,console_size=%lx,pmsg_size=%lx,ftrace_size=%lx\n",
+		ramoops_data.record_size, ramoops_data.console_size,
+		ramoops_data.pmsg_size, ramoops_data.ftrace_size);
 
 	return 0;
 }

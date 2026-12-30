@@ -43,7 +43,10 @@ if enabled, all reasons are included; otherwise the limit is
 
 With ``ramoops_memreserve=4M``, the Qualcomm reservation contains two
 512 KiB dump slots, a 2 MiB console, and a 1 MiB userspace message buffer,
-in that order. Save any existing records before changing layouts.
+in that order, or four dump slots and no userspace buffer when
+``CONFIG_PSTORE_PMSG`` is disabled. Other sizes split the same way:
+half console, a quarter pmsg (if enabled), the rest 512 KiB dump
+slots. Save any existing records before changing layouts.
 
 The module uses a counter to record multiple dumps but the counter gets reset
 on restart (i.e. new dumps after the restart will overwrite old ones).
