@@ -25,7 +25,7 @@ jobs:
 
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 4G
+      CCACHE_MAXSIZE: 2G
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_SLOPPINESS: file_macro,locale,time_macros
 
@@ -73,16 +73,20 @@ jobs:
 
       # ccache only pays off across runs if the cache directory survives
       # the runner, so restore it before building and let actions/cache
-      # save it back afterwards. The key carries the run id so every run
-      # saves its updated cache; restore-keys picks up the newest cache
-      # for this branch, falling back to any munch cache.
+      # save it back afterwards. One shared cache for every branch: the
+      # objects are content-addressed, so a branch name in the key only
+      # fragments the cache and makes entries evict each other under the
+      # 10GB Actions cache limit. The key carries the run id so every
+      # run saves its updated cache; restore-keys picks up the newest
+      # munch cache. 2G keeps each saved entry small enough that a few
+      # generations fit without eviction and the post-job upload stays
+      # cheap.
       - name: Restore ccache
         uses: actions/cache@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-munch-${{ github.event.inputs.kernel_branch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-munch-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            ccache-munch-${{ github.event.inputs.kernel_branch }}-
             ccache-munch-
 
       - name: Setup ccache
@@ -114,6 +118,10 @@ jobs:
           clang --version
 
           echo "PATH=$PATH" >> $GITHUB_ENV
+          # The toolchain is downloaded fresh every run; key ccache on
+          # the compiler version string instead of the binary mtime so
+          # a re-extracted identical clang still hits the cache.
+          echo "CCACHE_COMPILERCHECK=string:$(clang --version | head -1)" >> $GITHUB_ENV
 
       - name: Setup KernelSU
         working-directory: kernel
