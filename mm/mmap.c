@@ -848,21 +848,13 @@ again:
 	}
 
 	/*
-	 * Dual-maintain mm_mt: erase the old ranges before mutating
-	 * them in place. Erase is self-contained (internal GFP_KERNEL
-	 * retry) and a no-op if the entry is already gone.
+	 * Dual-maintain mm_mt without erasing first: mas_erase() can
+	 * allocate with GFP_KERNEL|__GFP_NOFAIL, and here that would
+	 * reclaim under mmap_write + i_mmap + anon_vma locks.  The
+	 * preallocated stores below overwrite the old ranges in
+	 * place; in every case (split, merge, boundary shift, grow)
+	 * the final ranges cover the old ones.
 	 */
-	{
-		MA_STATE(mas_del, &mm->mm_mt, vma->vm_start,
-			 vma->vm_start);
-		mas_erase(&mas_del);
-		if (adjust_next) {
-			MA_STATE(mas_del_next, &mm->mm_mt,
-				 next->vm_start, next->vm_start);
-			mas_erase(&mas_del_next);
-		}
-	}
-
 	if (start != vma->vm_start)
 		vma->vm_start = start;
 	if (end != vma->vm_end)
@@ -902,9 +894,9 @@ again:
 	}
 
 	/*
-	 * Dual-maintain mm_mt: re-store the surviving VMA(s) with their
-	 * final bounds, consuming the preallocated nodes. Unlinked VMAs
-	 * were already erased (explicitly above, or via the unlink paths).
+	 * Dual-maintain mm_mt: store the surviving VMA(s) with their
+	 * final bounds, consuming the preallocated nodes.  The stores
+	 * overwrite the old ranges (and any merged-away next) in place.
 	 */
 	vma_mas_store(vma, &mas);
 	if (adjust_next && !remove_next)
@@ -2345,9 +2337,14 @@ static int expand_upwards(struct vm_area_struct *vma, unsigned long address)
 					error = -ENOMEM;
 			}
 			if (!error) {
-				MA_STATE(mas_del, &mm->mm_mt,
-					 vma->vm_start, vma->vm_start);
-				mas_erase(&mas_del);
+				/*
+				 * No mas_erase() here: it can allocate
+				 * NOFAIL and would leave a hole in mm_mt
+				 * visible to fault-path find_vma() under
+				 * mmap_read for the whole sleep.  The
+				 * preallocated store below overwrites the
+				 * old range in place.
+				 */
 				/*
 				 * We only hold a shared mmap_sem lock here,
 				 * so we need to protect against concurrent
@@ -2442,9 +2439,14 @@ int expand_downwards(struct vm_area_struct *vma, unsigned long address)
 					error = -ENOMEM;
 			}
 			if (!error) {
-				MA_STATE(mas_del, &mm->mm_mt,
-					 vma->vm_start, vma->vm_start);
-				mas_erase(&mas_del);
+				/*
+				 * No mas_erase() here: it can allocate
+				 * NOFAIL and would leave a hole in mm_mt
+				 * visible to fault-path find_vma() under
+				 * mmap_read for the whole sleep.  The
+				 * preallocated store below overwrites the
+				 * old range in place.
+				 */
 				/*
 				 * We only hold a shared mmap_sem lock here,
 				 * so we need to protect against concurrent
