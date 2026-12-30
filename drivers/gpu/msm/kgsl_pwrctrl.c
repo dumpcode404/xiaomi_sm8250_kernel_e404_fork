@@ -3022,8 +3022,16 @@ int kgsl_active_count_get(struct kgsl_device *device)
 	if (WARN_ON(!mutex_is_locked(&device->mutex)))
 		return -EINVAL;
 
-	if ((atomic_read(&device->active_cnt) == 0) &&
-		(device->state != KGSL_STATE_ACTIVE)) {
+	/*
+	 * Wake from SLUMBER even if active_cnt is non-zero: a failed GPU
+	 * reset (or a forced power-down) can leave the device in SLUMBER
+	 * while other holders still own an active count reference. Those
+	 * holders must not make this get succeed against a powered-off
+	 * GPU, so the state, not just the count, decides the wakeup.
+	 */
+	if (device->state == KGSL_STATE_SLUMBER ||
+	    ((atomic_read(&device->active_cnt) == 0) &&
+	     (device->state != KGSL_STATE_ACTIVE))) {
 		mutex_unlock(&device->mutex);
 		wait_for_completion(&device->hwaccess_gate);
 		mutex_lock(&device->mutex);
