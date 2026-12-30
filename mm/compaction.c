@@ -414,6 +414,10 @@ static bool test_and_set_skip(struct compact_control *cc, struct page *page,
 	if (cc->ignore_skip_hint)
 		return false;
 
+	/* fast_find_migrateblock() already marked this block skip. */
+	if (cc->fast_find_block)
+		return false;
+
 	if (!IS_ALIGNED(pfn, pageblock_nr_pages))
 		return false;
 
@@ -903,7 +907,13 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 		 */
 		if (!valid_page && (IS_ALIGNED(low_pfn, pageblock_nr_pages) ||
 				    low_pfn == cc->zone->zone_start_pfn)) {
-			if (!cc->ignore_skip_hint && get_pageblock_skip(page)) {
+			/*
+			 * fast_find_migrateblock() marks its own block
+			 * skip to deter other compactors; that must not
+			 * make isolation reject the block it chose.
+			 */
+			if (!cc->ignore_skip_hint && !cc->fast_find_block &&
+			    get_pageblock_skip(page)) {
 				low_pfn = end_pfn;
 				goto isolate_abort;
 			}
@@ -1677,7 +1687,9 @@ reinit_migrate_pfn(struct compact_control *cc)
 	if (!cc->fast_start_pfn || cc->fast_start_pfn == ULONG_MAX)
 		return cc->migrate_pfn;
 
-	cc->migrate_pfn = cc->fast_start_pfn;
+	/* Never move the migration scanner backwards. */
+	if (cc->fast_start_pfn > cc->migrate_pfn)
+		cc->migrate_pfn = cc->fast_start_pfn;
 	cc->fast_start_pfn = ULONG_MAX;
 
 	return cc->migrate_pfn;
@@ -1756,7 +1768,8 @@ static unsigned long fast_find_migrateblock(struct compact_control *cc)
 
 			nr_scanned++;
 			free_pfn = page_to_pfn(freepage);
-			if (free_pfn < high_pfn) {
+			if (free_pfn >= cc->migrate_pfn &&
+			    free_pfn < high_pfn) {
 				/*
 				 * Avoid if skipped recently. Ideally it would
 				 * move to the tail but even safe iteration of
@@ -1834,6 +1847,7 @@ static isolate_migrate_t isolate_migratepages(struct zone *zone,
 	 * search was successful.
 	 */
 	fast_find_block = low_pfn != cc->migrate_pfn && !cc->fast_search_fail;
+	cc->fast_find_block = fast_find_block;
 
 	/* Only scan within a pageblock boundary */
 	block_end_pfn = pageblock_end_pfn(low_pfn);
@@ -1843,7 +1857,7 @@ static isolate_migrate_t isolate_migratepages(struct zone *zone,
 	 * Do not cross the free scanner.
 	 */
 	for (; block_end_pfn <= cc->free_pfn;
-			fast_find_block = false,
+			fast_find_block = false, cc->fast_find_block = false,
 			low_pfn = block_end_pfn,
 			block_start_pfn = block_end_pfn,
 			block_end_pfn += pageblock_nr_pages) {
@@ -2699,12 +2713,15 @@ int sysctl_compact_memory;
  * aggressively the kernel should compact memory in the
  * background. It takes values in the range [0, 100].
  */
-/* E404: upstream default 20. The experiment value of 5 left too
- * little background defragmentation at high usage, pushing
- * compaction stalls onto the allocation path. Still tunable via
- * /proc/sys/vm/compaction_proactiveness.
+/*
+ * E404: default 0 (Batch B decision, MM-10). THP is disabled on
+ * munch, so proactive compaction only whole-zone scans for a
+ * THP order-9 target nobody consumes, churns CMA blocks and
+ * wakes kcompactd every 500ms. Still tunable via
+ * /proc/sys/vm/compaction_proactiveness; revert this commit to
+ * restore the upstream default of 20.
  */
-int __read_mostly sysctl_compaction_proactiveness = 20;
+int __read_mostly sysctl_compaction_proactiveness;
 
 int compaction_proactiveness_sysctl_handler(struct ctl_table *table, int write,
 		void *buffer, size_t *length, loff_t *ppos)
@@ -2748,9 +2765,7 @@ int sysctl_compaction_handler(struct ctl_table *table, int write,
 int sysctl_extfrag_handler(struct ctl_table *table, int write,
 			void __user *buffer, size_t *length, loff_t *ppos)
 {
-	proc_dointvec_minmax(table, write, buffer, length, ppos);
-
-	return 0;
+	return proc_dointvec_minmax(table, write, buffer, length, ppos);
 }
 
 #if defined(CONFIG_SYSFS) && defined(CONFIG_NUMA)
