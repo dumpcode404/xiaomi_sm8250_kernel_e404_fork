@@ -384,10 +384,13 @@ static void zspage_read_lock(struct zspage *zspage)
 	rwsem_acquire_read(&zsl->dep_map, 0, 0, _RET_IP_);
 
 	/*
-	 * Wait for a writer (cnt < 0) preemptibly: the writer drops
-	 * zsl->lock for its whole section, so spinning on the raw
-	 * spinlock would burn a CPU with preemption disabled for the
-	 * duration of a zspage migration.
+	 * Wait for a writer (cnt < 0) without burning a CPU: the
+	 * writer drops zsl->lock for its whole section and may sleep
+	 * during migration, so a pure cpu_relax() spin can starve
+	 * the writer itself on a busy system.  Yield when the
+	 * caller context allows it; some callers hold class->lock,
+	 * where scheduling would be illegal, and those keep the
+	 * short spin the atomic-writer contract guarantees.
 	 */
 	for (;;) {
 		spin_lock(&zsl->lock);
@@ -397,7 +400,10 @@ static void zspage_read_lock(struct zspage *zspage)
 			break;
 		}
 		spin_unlock(&zsl->lock);
-		cpu_relax();
+		if (!in_atomic())
+			cond_resched();
+		else
+			cpu_relax();
 	}
 
 	lock_acquired(&zsl->dep_map, _RET_IP_);
