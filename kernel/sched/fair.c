@@ -1213,6 +1213,22 @@ static inline void cancel_protect_slice(struct sched_entity *se)
  *
  * Which allows tree pruning through eligibility.
  */
+static inline int throttled_hierarchy(struct cfs_rq *cfs_rq);
+
+/*
+ * In the single-runqueue model every task entity lives in the root
+ * EEVDF tree, including tasks of a throttled cgroup: throttle_cfs_rq()
+ * only dequeues the group entity and drops the hierarchical counters
+ * above the throttled level.  Such tasks must therefore be filtered
+ * out explicitly at pick time, otherwise a throttled group keeps
+ * running past its quota whenever another task keeps the root
+ * h_nr_queued non-zero.
+ */
+static inline bool se_throttled(struct sched_entity *se)
+{
+	return throttled_hierarchy(cfs_rq_of(se));
+}
+
 static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 {
 	struct rb_node *node = cfs_rq->tasks_timeline.rb_root.rb_node;
@@ -1224,20 +1240,27 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 	 * We can safely skip eligibility check if there is only one entity
 	 * in this cfs_rq, saving some cycles.
 	 */
-	if (cfs_rq->h_nr_queued == 1)
-		return curr && curr->on_rq ? curr : se;
+	if (cfs_rq->h_nr_queued == 1) {
+		struct sched_entity *only = curr && curr->on_rq ? curr : se;
+
+		if (only && !se_throttled(only))
+			return only;
+		/* The single counted entity is elsewhere; scan below. */
+	}
 
 	/*
 	 * Picking the ->next buddy will affect latency but not fairness.
 	 */
 	if (sched_feat(PICK_BUDDY) && protect &&
-	    cfs_rq->next && entity_eligible(cfs_rq, cfs_rq->next)) {
+	    cfs_rq->next && !se_throttled(cfs_rq->next) &&
+	    entity_eligible(cfs_rq, cfs_rq->next)) {
 		/* ->next will never be delayed */
 		WARN_ON_ONCE(cfs_rq->next->sched_delayed);
 		return cfs_rq->next;
 	}
 
-	if (curr && (!curr->on_rq || !entity_eligible(cfs_rq, curr)))
+	if (curr && (!curr->on_rq || se_throttled(curr) ||
+		     !entity_eligible(cfs_rq, curr)))
 		curr = NULL;
 
 	if (curr && protect && protect_slice(curr))
@@ -1280,6 +1303,30 @@ static struct sched_entity *pick_eevdf(struct cfs_rq *cfs_rq, bool protect)
 found:
 	if (!best || (curr && entity_before(curr, best)))
 		best = curr;
+
+	if (best && se_throttled(best)) {
+		/*
+		 * The EEVDF winner belongs to a throttled hierarchy.  The
+		 * augmented tree cannot prune throttled subtrees, so fall
+		 * back to a deadline-order scan for the first eligible
+		 * entity that is not throttled.  This only runs while a
+		 * throttled entity would otherwise be picked.
+		 */
+		struct rb_node *n;
+
+		best = NULL;
+		for (n = rb_first_cached(&cfs_rq->tasks_timeline); n;
+		     n = rb_next(n)) {
+			se = __node_2_se(n);
+			if (!se_throttled(se) &&
+			    entity_eligible(cfs_rq, se)) {
+				best = se;
+				break;
+			}
+		}
+		if (!best || (curr && entity_before(curr, best)))
+			best = curr;
+	}
 
 	return best;
 }
@@ -3700,7 +3747,8 @@ static void reweight_eevdf(struct cfs_rq *cfs_rq, struct sched_entity *se,
 			rel_vprot = true;
 		}
 
-		cfs_rq->h_nr_queued--;
+		if (!se_throttled(se))
+			cfs_rq->h_nr_queued--;
 		if (!curr)
 			__dequeue_entity(cfs_rq, se);
 	}
@@ -3721,7 +3769,8 @@ static void reweight_eevdf(struct cfs_rq *cfs_rq, struct sched_entity *se,
 
 		if (!curr)
 			__enqueue_entity(cfs_rq, se);
-		cfs_rq->h_nr_queued++;
+		if (!se_throttled(se))
+			cfs_rq->h_nr_queued++;
 	}
 }
 
@@ -5312,6 +5361,8 @@ static void set_next_buddy(struct cfs_rq *cfs_rq, struct sched_entity *se)
 {
 	if (WARN_ON_ONCE(!se->on_rq || se->sched_delayed))
 		return;
+	if (se_throttled(se))
+		return;
 	if (se_is_idle(se))
 		return;
 	cfs_rq->next = se;
@@ -5441,6 +5492,8 @@ pick_next_entity(struct rq *rq, bool protect)
 	struct sched_entity *se;
 
 	se = pick_eevdf(cfs_rq, protect);
+	if (!se)
+		return NULL;
 	if (se->sched_delayed) {
 		__dequeue_task(rq, task_of(se), DEQUEUE_SLEEP | DEQUEUE_DELAYED);
 		/*
@@ -5621,7 +5674,13 @@ static void __account_cfs_rq_runtime(struct cfs_rq *cfs_rq, u64 delta_exec)
 	 * if we're unable to extend our runtime we resched so that the active
 	 * hierarchy can be throttled
 	 */
-	if (!assign_cfs_rq_runtime(cfs_rq) && likely(cfs_rq->curr))
+	/*
+	 * cfs_rq->curr is only maintained on the root cfs_rq in the
+	 * single-runqueue model; the per-level current is h_curr.
+	 * Reading ->curr here meant quota exhaustion in a cgroup never
+	 * requested a reschedule from the accounting path.
+	 */
+	if (!assign_cfs_rq_runtime(cfs_rq) && likely(cfs_rq->h_curr))
 		resched_curr(rq_of(cfs_rq));
 }
 
@@ -6557,6 +6616,7 @@ static unsigned long enqueue_hierarchy(struct task_struct *p, int flags)
 	struct sched_entity *se = &p->se;
 	int h_nr_idle = task_has_idle_policy(p);
 	int h_nr_runnable = 1;
+	bool counted = true;
 	struct cfs_rq *cfs_rq;
 
 	/*
@@ -6578,9 +6638,20 @@ static unsigned long enqueue_hierarchy(struct task_struct *p, int flags)
 			update_cfs_group(se);
 		}
 
-		cfs_rq->h_nr_runnable += h_nr_runnable;
-		cfs_rq->h_nr_queued++;
-		cfs_rq->h_nr_idle += h_nr_idle;
+		/*
+		 * Hierarchical counters stop above the first throttled
+		 * level: throttle_cfs_rq() already dropped this group's
+		 * contribution from its ancestors, and unthrottle_cfs_rq()
+		 * adds back the then-current delta.  Counting ancestors
+		 * here as well would double-count on unthrottle.
+		 */
+		if (counted) {
+			cfs_rq->h_nr_runnable += h_nr_runnable;
+			cfs_rq->h_nr_queued++;
+			cfs_rq->h_nr_idle += h_nr_idle;
+		}
+		if (cfs_rq_throttled(cfs_rq))
+			counted = false;
 
 		if (cfs_rq_is_idle(cfs_rq))
 			h_nr_idle = 1;
@@ -6671,8 +6742,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		__enqueue_entity(cfs_rq, se);
 	}
 
-	/* At this point se is NULL and we are at root level*/
-	add_nr_running(rq, 1);
+	/* Throttled tasks are not runnable; unthrottle adds them back. */
+	if (!throttled_hierarchy(cfs_rq_of(&p->se)))
+		add_nr_running(rq, 1);
 
 	/*
 	 * Since new tasks are assigned an initial util_avg equal to
@@ -6703,6 +6775,7 @@ static void dequeue_hierarchy(struct task_struct *p, int flags)
 	int h_nr_runnable = 1;
 	struct cfs_rq *cfs_rq;
 	bool dequeue = true;
+	bool counted = true;
 
 	/* Already accounted via set_delayed(). */
 	if (se->sched_delayed)
@@ -6722,9 +6795,14 @@ static void dequeue_hierarchy(struct task_struct *p, int flags)
 			update_cfs_group(se);
 		}
 
-		cfs_rq->h_nr_runnable -= h_nr_runnable;
-		cfs_rq->h_nr_queued--;
-		cfs_rq->h_nr_idle -= h_nr_idle;
+		/* Mirror enqueue: stop above the throttled level. */
+		if (counted) {
+			cfs_rq->h_nr_runnable -= h_nr_runnable;
+			cfs_rq->h_nr_queued--;
+			cfs_rq->h_nr_idle -= h_nr_idle;
+		}
+		if (cfs_rq_throttled(cfs_rq))
+			counted = false;
 
 		if (cfs_rq_is_idle(cfs_rq))
 			h_nr_idle = 1;
@@ -6787,7 +6865,9 @@ static bool __dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 	if (se != cfs_rq->curr)
 		__dequeue_entity(cfs_rq, se);
 
-	sub_nr_running(rq, 1);
+	/* Already dropped by throttle_cfs_rq() when throttled. */
+	if (!throttled_hierarchy(cfs_rq_of(se)))
+		sub_nr_running(rq, 1);
 
 	/* balance early to pull high priority tasks */
 	if (unlikely(!was_sched_idle && sched_idle_rq(rq)))
@@ -8797,10 +8877,16 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	}
 
 pick:
-	if (cfs_rq->h_nr_queued) {
+	if (rq->cfs.h_nr_queued) {
+		unsigned int queued = rq->cfs.h_nr_queued;
+
 		nse = pick_next_entity(rq, preempt_action != PREEMPT_WAKEUP_SHORT);
-		if (unlikely(!nse))
-			goto pick;
+		if (unlikely(!nse)) {
+			/* Retry only if a delayed entity was dequeued. */
+			if (rq->cfs.h_nr_queued < queued)
+				goto pick;
+			goto update;
+		}
 
 		/* If @p has become the most eligible task, force preemption */
 		if (nse == pse)
@@ -8841,9 +8927,17 @@ again:
 	if (cfs_rq->curr && cfs_rq->curr->on_rq)
 		update_curr_eevdf(cfs_rq);
 
-	se = pick_next_entity(rq, true);
-	if (!se)
-		goto again;
+	{
+		unsigned int queued = cfs_rq->h_nr_queued;
+
+		se = pick_next_entity(rq, true);
+		if (!se) {
+			/* Retry only if a delayed entity was dequeued. */
+			if (cfs_rq->h_nr_queued < queued)
+				goto again;
+			return NULL;
+		}
+	}
 
 	return task_of(se);
 }
@@ -8980,8 +9074,8 @@ static bool yield_to_task_fair(struct rq *rq, struct task_struct *p)
 {
 	struct sched_entity *se = &p->se;
 
-	/* !se->on_rq also covers throttled task */
-	if (!se->on_rq || se->sched_delayed)
+	/* Throttled tasks stay on_rq in the single-runqueue model. */
+	if (!se->on_rq || se->sched_delayed || se_throttled(se))
 		return false;
 
 	/* Tell the scheduler that we'd really like se to run next. */
