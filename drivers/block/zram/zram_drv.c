@@ -1300,6 +1300,8 @@ static void zram_debugfs_destroy(void) {};
 static void zram_accessed(struct zram *zram, u32 index)
 {
 	zram_clear_flag(zram, index, ZRAM_IDLE);
+	/* Match the tracking build: access cancels post-processing. */
+	zram_clear_flag(zram, index, ZRAM_PP_SLOT);
 };
 static void zram_debugfs_register(struct zram *zram) {};
 static void zram_debugfs_unregister(struct zram *zram) {};
