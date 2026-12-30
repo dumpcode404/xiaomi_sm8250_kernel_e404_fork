@@ -20,6 +20,7 @@
 
 #define CREATE_TRACE_POINTS
 
+#include <linux/bitmap.h>
 #include <linux/memblock.h>
 #include <linux/err.h>
 #include <linux/mm.h>
@@ -520,7 +521,16 @@ struct page *cma_alloc(struct cma *cma, size_t count, unsigned int align,
 		mutex_unlock(&cma->lock);
 
 		pfn = cma->base_pfn + (bitmap_no << cma->order_per_bit);
-		mutex_lock(&cma_mutex);
+		/*
+		 * A waiter with a fatal signal must not hang behind
+		 * another area's sync migration; cma_alloc() may
+		 * always fail and callers fall back or die.
+		 */
+		if (mutex_lock_killable(&cma_mutex)) {
+			cma_clear_bitmap(cma, pfn, count);
+			ret = -EINTR;
+			break;
+		}
 		ret = alloc_contig_range(pfn, pfn + count, MIGRATE_CMA,
 				     GFP_KERNEL | (no_warn ? __GFP_NOWARN : 0));
 		mutex_unlock(&cma_mutex);
@@ -576,8 +586,8 @@ EXPORT_SYMBOL_GPL(cma_alloc);
  */
 bool cma_release(struct cma *cma, const struct page *pages, unsigned int count)
 {
-	unsigned long pfn;
-	unsigned long i, leaked = 0;
+	unsigned long pfn, bitmap_no, bitmap_count;
+	unsigned long i;
 
 	if (!cma || !pages)
 		return false;
@@ -589,25 +599,60 @@ bool cma_release(struct cma *cma, const struct page *pages, unsigned int count)
 	if (pfn < cma->base_pfn || pfn >= cma->base_pfn + cma->count)
 		return false;
 
-	VM_BUG_ON(pfn + count > cma->base_pfn + cma->count);
+	if (!count)
+		return true;
 
 	/*
-	 * A driver may free a CMA area before quiescing DMA. Do not free
-	 * the pages or clear the bitmap while any of them is still in use:
-	 * handing the same PFN to a new owner would corrupt both users.
-	 * The region is intentionally leaked in that case.
+	 * In-area but invalid releases must return true: false tells
+	 * dma_direct_free() the pages are not CMA and it would free
+	 * them through the buddy allocator a second time.  Leak the
+	 * region instead of corrupting another owner.
 	 */
-	for (i = 0; i < count; i++)
-		leaked += page_count(pfn_to_page(pfn + i)) != 1;
-
-	if (leaked) {
-		pr_warn_ratelimited("%s: %lu pages are still in use, not freeing CMA region!\n",
-				    __func__, leaked);
+	if (count > cma->count - (pfn - cma->base_pfn) ||
+	    !IS_ALIGNED(pfn - cma->base_pfn, 1UL << cma->order_per_bit)) {
+		pr_warn_ratelimited("%s: invalid release pfn %lu count %u\n",
+				    __func__, pfn, count);
 		return true;
 	}
 
-	free_contig_range(pfn, count);
-	cma_clear_bitmap(cma, pfn, count);
+	bitmap_no = (pfn - cma->base_pfn) >> cma->order_per_bit;
+	bitmap_count = cma_bitmap_pages_to_bits(cma, count);
+
+	/*
+	 * Hold cma->lock from bitmap validation through freeing so a
+	 * concurrent release cannot double-free and a concurrent
+	 * alloc cannot claim pages that are still owned.  Freezing
+	 * each refcount 1 -> 0 closes the check-then-free race: a
+	 * speculative get_page_unless_zero() after the freeze fails
+	 * instead of resurrecting a page being handed to buddy.
+	 * A driver may free a CMA area before quiescing DMA; if any
+	 * page is still in use the freeze fails, the region stays
+	 * marked allocated and is intentionally leaked.
+	 */
+	mutex_lock(&cma->lock);
+	if (find_next_zero_bit(cma->bitmap, bitmap_no + bitmap_count,
+			       bitmap_no) < bitmap_no + bitmap_count) {
+		mutex_unlock(&cma->lock);
+		pr_warn_ratelimited("%s: pfn %lu count %u not allocated, double release?\n",
+				    __func__, pfn, count);
+		return true;
+	}
+
+	for (i = 0; i < count; i++) {
+		if (page_ref_freeze(pfn_to_page(pfn + i), 1))
+			continue;
+		pr_warn_ratelimited("%s: pfn %lu still in use (count %d), not freeing CMA region!\n",
+				    __func__, pfn + i,
+				    page_count(pfn_to_page(pfn + i)));
+		while (i--)
+			page_ref_unfreeze(pfn_to_page(pfn + i), 1);
+		mutex_unlock(&cma->lock);
+		return true;
+	}
+
+	bitmap_clear(cma->bitmap, bitmap_no, bitmap_count);
+	free_contig_frozen_range(pfn, count);
+	mutex_unlock(&cma->lock);
 	trace_cma_release(pfn, pages, count);
 
 	return true;

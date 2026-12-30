@@ -9081,6 +9081,24 @@ void free_contig_range(unsigned long pfn, unsigned nr_pages)
 	}
 	WARN(count != 0, "%d pages are still in use!\n", count);
 }
+
+/*
+ * Free pages whose refcount the caller froze to zero with
+ * page_ref_freeze(page, 1), e.g. cma_release().  Unlike
+ * free_contig_range() no reference is dropped here: the pages are
+ * already in the state free_unref_page() expects, and a speculative
+ * get_page_unless_zero() cannot resurrect them in between.
+ */
+void free_contig_frozen_range(unsigned long pfn, unsigned nr_pages)
+{
+	for (; nr_pages--; pfn++) {
+		struct page *page = pfn_to_page(pfn);
+
+		if (WARN_ON_ONCE(page_count(page) != 0))
+			continue;
+		free_unref_page(page);
+	}
+}
 #endif
 
 /*
