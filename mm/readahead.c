@@ -178,7 +178,10 @@ unsigned int __do_page_cache_readahead(struct address_space *mapping,
 		if (page_offset > end_index)
 			break;
 
+		/* Presence check only; xa_load needs RCU or the xa lock. */
+		rcu_read_lock();
 		page = xa_load(&mapping->i_pages, page_offset);
+		rcu_read_unlock();
 		if (page && !xa_is_value(page)) {
 			/*
 			 * Page already present?  Kick off the current batch of
@@ -223,10 +226,21 @@ unsigned int __do_page_cache_readahead(struct address_space *mapping,
 		unsigned long i;
 
 		for (i = 0; i < nr_to_read; i++) {
-			struct page *p = xa_load(&mapping->i_pages, offset + i);
+			struct page *p;
 
-			if (p && !xa_is_value(p))
-				set_bit(PG_willneed_hint, &p->flags);
+			if (offset + i > end_index)
+				break;
+			/*
+			 * Take a reference: a bare xa_load() races
+			 * truncate/eviction, and stamping a freed page
+			 * would pin the hint on an unrelated page.
+			 */
+			p = find_get_page(mapping, offset + i);
+			if (!p)
+				continue;
+			set_bit(PG_willneed_hint,
+				&compound_head(p)->flags);
+			put_page(p);
 		}
 	}
 
