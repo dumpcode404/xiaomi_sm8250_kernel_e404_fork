@@ -383,9 +383,22 @@ static void zspage_read_lock(struct zspage *zspage)
 
 	rwsem_acquire_read(&zsl->dep_map, 0, 0, _RET_IP_);
 
-	spin_lock(&zsl->lock);
-	zsl->cnt++;
-	spin_unlock(&zsl->lock);
+	/*
+	 * Wait for a writer (cnt < 0) preemptibly: the writer drops
+	 * zsl->lock for its whole section, so spinning on the raw
+	 * spinlock would burn a CPU with preemption disabled for the
+	 * duration of a zspage migration.
+	 */
+	for (;;) {
+		spin_lock(&zsl->lock);
+		if (zsl->cnt >= 0) {
+			zsl->cnt++;
+			spin_unlock(&zsl->lock);
+			break;
+		}
+		spin_unlock(&zsl->lock);
+		cpu_relax();
+	}
 
 	lock_acquired(&zsl->dep_map, _RET_IP_);
 }
@@ -410,6 +423,7 @@ static __must_check bool zspage_write_trylock(struct zspage *zspage)
 		zsl->cnt = ZS_PAGE_WRLOCKED;
 		rwsem_acquire(&zsl->dep_map, 0, 1, _RET_IP_);
 		lock_acquired(&zsl->dep_map, _RET_IP_);
+		spin_unlock(&zsl->lock);
 		return true;
 	}
 
@@ -423,6 +437,7 @@ static void zspage_write_unlock(struct zspage *zspage)
 
 	rwsem_release(&zsl->dep_map, 1, _RET_IP_);
 
+	spin_lock(&zsl->lock);
 	zsl->cnt = ZS_PAGE_UNLOCKED;
 	spin_unlock(&zsl->lock);
 }
