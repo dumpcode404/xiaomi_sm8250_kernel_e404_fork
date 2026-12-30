@@ -113,7 +113,7 @@ bool page_counter_try_charge(struct page_counter *counter,
 		new = atomic_long_add_return(nr_pages, &c->usage);
 		if (new > c->max) {
 			atomic_long_sub(nr_pages, &c->usage);
-			propagate_protected_usage(c, new);
+			propagate_protected_usage(c, new - nr_pages);
 			/*
 			 * This is racy, but we can live with some
 			 * inaccuracy in the failcnt.

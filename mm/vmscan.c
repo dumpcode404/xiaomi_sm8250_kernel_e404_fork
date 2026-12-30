@@ -1140,6 +1140,13 @@ void page_inc_lru_refs(struct page *page, unsigned int flags)
 		if (!lruvec) {
 			lruvec = page_lruvec_live_get(page);
 			spin_lock_irq(&lruvec_pgdat(lruvec)->lru_lock);
+			/*
+			 * Re-resolve under lru_lock: reparenting may
+			 * have moved the page to a live ancestor since
+			 * the unlocked resolve, and updating the dying
+			 * lruvec's nr_pages would drift the gen sizes.
+			 */
+			lruvec = __lruvec_get_live(lruvec);
 			lrugen = &lruvec->lrugen;
 		}
 		max_seq = READ_ONCE(lrugen->max_seq);
@@ -2823,7 +2830,8 @@ static inline bool reclaimable_anon_is_low(struct mem_cgroup *memcg,
 
 		anon_pages = lruvec_page_state(lruvec, NR_INACTIVE_ANON) +
 			     lruvec_page_state(lruvec, NR_ACTIVE_ANON);
-		swapcache = lruvec_page_state(lruvec, NR_SWAPCACHE);
+		/* NR_SWAPCACHE is charged to root, read the node. */
+		swapcache = node_page_state(pgdat, NR_SWAPCACHE);
 	} else {
 		anon_pages = node_page_state(pgdat, NR_INACTIVE_ANON) +
 			     node_page_state(pgdat, NR_ACTIVE_ANON);

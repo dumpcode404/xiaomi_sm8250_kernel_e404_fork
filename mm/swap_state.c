@@ -125,11 +125,14 @@ void show_swap_cache_info(void)
  */
 static struct lruvec *swapcache_lruvec(struct folio *folio)
 {
-	struct mem_cgroup *memcg = page_memcg(&folio->page);
-
-	if (!memcg)
-		memcg = root_mem_cgroup;
-	return mem_cgroup_lruvec(page_pgdat(&folio->page), memcg);
+	/*
+	 * Always charge root: at add time the page may not be charged
+	 * to its memcg yet, while at delete time it is, so charging
+	 * page_memcg() leaks NR_SWAPCACHE on root and underflows the
+	 * app memcg. The node counter stays balanced either way.
+	 */
+	return mem_cgroup_lruvec(page_pgdat(&folio->page),
+				 root_mem_cgroup);
 }
 
 static int __add_to_swap_cache(struct folio *folio, swp_entry_t entry,
