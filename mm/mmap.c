@@ -669,6 +669,8 @@ int __vma_adjust(struct vm_area_struct *vma, unsigned long start,
 	MA_STATE(mas, &mm->mm_mt, start, end - 1);
 	MA_STATE(mas_next, &mm->mm_mt, 0, 0);
 	MA_STATE(mas_insert, &mm->mm_mt, 0, 0);
+	MA_STATE(mas_del, &mm->mm_mt, 0, 0);
+	MA_STATE(mas_del_next, &mm->mm_mt, 0, 0);
 
 	vma_start_write(vma);
 	if (next)
@@ -785,15 +787,32 @@ again:
 	 * pass of case 6 runs after the first one has been committed and
 	 * cannot be unwound, so it uses __GFP_NOFAIL.
 	 */
-	if (mas_preallocate(&mas, vma, gfp)) {
+	/*
+	 * Also preallocate the states that clear the old ranges.  The
+	 * final stores only cover the final bounds, so a shrink (or a
+	 * boundary shift that shrinks @next) would otherwise leave
+	 * the part of the old range outside the final bounds still
+	 * pointing at the VMA in mm_mt, and find_vma() would return
+	 * a VMA for addresses outside vm_start/vm_end.  Clearing
+	 * with preallocated states keeps allocation out of the
+	 * i_mmap/anon_vma critical section below.
+	 */
+	if (mas_preallocate(&mas, vma, gfp) ||
+	    mas_preallocate(&mas_del, NULL, gfp) ||
+	    (adjust_next && mas_preallocate(&mas_del_next, NULL, gfp))) {
 		if (anon_dup)
 			unlink_anon_vmas(anon_dup);
+		mas_destroy(&mas);
+		mas_destroy(&mas_del);
+		mas_destroy(&mas_del_next);
 		return -ENOMEM;
 	}
 	if (insert && mas_preallocate(&mas_insert, insert, gfp)) {
 		if (anon_dup)
 			unlink_anon_vmas(anon_dup);
 		mas_destroy(&mas);
+		mas_destroy(&mas_del);
+		mas_destroy(&mas_del_next);
 		return -ENOMEM;
 	}
 	if (adjust_next && !remove_next &&
@@ -801,6 +820,8 @@ again:
 		if (anon_dup)
 			unlink_anon_vmas(anon_dup);
 		mas_destroy(&mas);
+		mas_destroy(&mas_del);
+		mas_destroy(&mas_del_next);
 		if (insert)
 			mas_destroy(&mas_insert);
 		return -ENOMEM;
@@ -848,20 +869,17 @@ again:
 	}
 
 	/*
-	 * Dual-maintain mm_mt: erase the old ranges before mutating
-	 * them in place. Erase is self-contained (internal GFP_KERNEL
-	 * retry) and a no-op if the entry is already gone.
+	 * Dual-maintain mm_mt: clear the old ranges with the states
+	 * preallocated above (no allocation here, so nothing reclaims
+	 * under mmap_write + i_mmap + anon_vma locks), then store the
+	 * final ranges below.  Clearing first is what makes shrink
+	 * and boundary-shift cases correct: the final store alone
+	 * would leave the trimmed part of the old range pointing at
+	 * the VMA.
 	 */
-	{
-		MA_STATE(mas_del, &mm->mm_mt, vma->vm_start,
-			 vma->vm_start);
-		mas_erase(&mas_del);
-		if (adjust_next) {
-			MA_STATE(mas_del_next, &mm->mm_mt,
-				 next->vm_start, next->vm_start);
-			mas_erase(&mas_del_next);
-		}
-	}
+	vma_mas_szero(&mas_del, vma->vm_start, vma->vm_end);
+	if (adjust_next)
+		vma_mas_szero(&mas_del_next, next->vm_start, next->vm_end);
 
 	if (start != vma->vm_start)
 		vma->vm_start = start;
@@ -902,9 +920,9 @@ again:
 	}
 
 	/*
-	 * Dual-maintain mm_mt: re-store the surviving VMA(s) with their
-	 * final bounds, consuming the preallocated nodes. Unlinked VMAs
-	 * were already erased (explicitly above, or via the unlink paths).
+	 * Dual-maintain mm_mt: store the surviving VMA(s) with their
+	 * final bounds, consuming the preallocated nodes.  The old
+	 * ranges were cleared above, so merged-away VMAs stay gone.
 	 */
 	vma_mas_store(vma, &mas);
 	if (adjust_next && !remove_next)
@@ -2345,9 +2363,19 @@ static int expand_upwards(struct vm_area_struct *vma, unsigned long address)
 					error = -ENOMEM;
 			}
 			if (!error) {
-				MA_STATE(mas_del, &mm->mm_mt,
-					 vma->vm_start, vma->vm_start);
-				mas_erase(&mas_del);
+				/*
+				 * No erase here: expanding only grows
+				 * the VMA, so the final range is a
+				 * superset of the old one and the
+				 * preallocated store below overwrites
+				 * it in place.  Erasing would also
+				 * leave a hole in mm_mt visible to
+				 * fault-path find_vma() under
+				 * mmap_read.  Shrinking, where the
+				 * old range is not covered, goes
+				 * through __vma_adjust() and clears
+				 * the old range there.
+				 */
 				/*
 				 * We only hold a shared mmap_sem lock here,
 				 * so we need to protect against concurrent
@@ -2442,9 +2470,19 @@ int expand_downwards(struct vm_area_struct *vma, unsigned long address)
 					error = -ENOMEM;
 			}
 			if (!error) {
-				MA_STATE(mas_del, &mm->mm_mt,
-					 vma->vm_start, vma->vm_start);
-				mas_erase(&mas_del);
+				/*
+				 * No erase here: expanding only grows
+				 * the VMA, so the final range is a
+				 * superset of the old one and the
+				 * preallocated store below overwrites
+				 * it in place.  Erasing would also
+				 * leave a hole in mm_mt visible to
+				 * fault-path find_vma() under
+				 * mmap_read.  Shrinking, where the
+				 * old range is not covered, goes
+				 * through __vma_adjust() and clears
+				 * the old range there.
+				 */
 				/*
 				 * We only hold a shared mmap_sem lock here,
 				 * so we need to protect against concurrent

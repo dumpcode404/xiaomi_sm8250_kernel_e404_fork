@@ -838,15 +838,30 @@ isolate_migratepages_block(struct compact_control *cc, unsigned long low_pfn,
 	 * list by either parallel reclaimers or compaction. If there are,
 	 * delay for some time until fewer pages are isolated
 	 */
-	while (unlikely(too_many_isolated(cc))) {
-		/* async migration should just abort */
-		if (cc->mode == MIGRATE_ASYNC)
-			return 0;
+	if (unlikely(too_many_isolated(cc))) {
+		unsigned long deadline = jiffies + 5 * HZ;
 
-		congestion_wait(BLK_RW_ASYNC, HZ/10);
+		do {
+			/* async migration should just abort */
+			if (cc->mode == MIGRATE_ASYNC)
+				return 0;
 
-		if (fatal_signal_pending(current))
-			return 0;
+			congestion_wait(BLK_RW_ASYNC, HZ/10);
+
+			if (fatal_signal_pending(current))
+				return 0;
+
+			/*
+			 * Bound the wait: kernel-thread callers
+			 * (kcompactd, CMA alloc) never see a fatal
+			 * signal, so a stuck isolated count would
+			 * hang them forever.  Returning 0 is the
+			 * existing abort path (COMPACT_CONTENDED /
+			 * -EINTR from alloc_contig_range()).
+			 */
+			if (time_after(jiffies, deadline))
+				return 0;
+		} while (too_many_isolated(cc));
 	}
 
 	cond_resched();
@@ -2126,7 +2141,8 @@ static enum compact_result __compact_finished(struct compact_control *cc)
 	}
 
 out:
-	if (cc->contended || fatal_signal_pending(current))
+	if (cc->contended || fatal_signal_pending(current) ||
+	    (cc->whole_zone && signal_pending(current)))
 		ret = COMPACT_CONTENDED;
 
 	return ret;

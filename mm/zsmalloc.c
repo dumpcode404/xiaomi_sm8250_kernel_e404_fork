@@ -383,9 +383,28 @@ static void zspage_read_lock(struct zspage *zspage)
 
 	rwsem_acquire_read(&zsl->dep_map, 0, 0, _RET_IP_);
 
-	spin_lock(&zsl->lock);
-	zsl->cnt++;
-	spin_unlock(&zsl->lock);
+	/*
+	 * Wait for a writer (cnt < 0) without burning a CPU: the
+	 * writer drops zsl->lock for its whole section and may sleep
+	 * during migration, so a pure cpu_relax() spin can starve
+	 * the writer itself on a busy system.  Yield when the
+	 * caller context allows it; some callers hold class->lock,
+	 * where scheduling would be illegal, and those keep the
+	 * short spin the atomic-writer contract guarantees.
+	 */
+	for (;;) {
+		spin_lock(&zsl->lock);
+		if (zsl->cnt >= 0) {
+			zsl->cnt++;
+			spin_unlock(&zsl->lock);
+			break;
+		}
+		spin_unlock(&zsl->lock);
+		if (!in_atomic())
+			cond_resched();
+		else
+			cpu_relax();
+	}
 
 	lock_acquired(&zsl->dep_map, _RET_IP_);
 }
@@ -410,6 +429,7 @@ static __must_check bool zspage_write_trylock(struct zspage *zspage)
 		zsl->cnt = ZS_PAGE_WRLOCKED;
 		rwsem_acquire(&zsl->dep_map, 0, 1, _RET_IP_);
 		lock_acquired(&zsl->dep_map, _RET_IP_);
+		spin_unlock(&zsl->lock);
 		return true;
 	}
 
@@ -423,6 +443,7 @@ static void zspage_write_unlock(struct zspage *zspage)
 
 	rwsem_release(&zsl->dep_map, 1, _RET_IP_);
 
+	spin_lock(&zsl->lock);
 	zsl->cnt = ZS_PAGE_UNLOCKED;
 	spin_unlock(&zsl->lock);
 }
