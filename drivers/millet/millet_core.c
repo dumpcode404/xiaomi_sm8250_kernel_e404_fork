@@ -278,7 +278,14 @@ static void millet_nl_recv(struct sk_buff *skb)
 		return;
 
 	if (uc.msg_type == LOOPBACK_MSG) {
-		millet_handle_loopback(uc.owner, nlh->nlmsg_pid);
+		/*
+		 * Register the portid the kernel assigned to the sender's
+		 * socket, not nlh->nlmsg_pid: the header is copied verbatim
+		 * from userspace, so trusting it lets any allowed sender
+		 * redirect this owner's events to an arbitrary socket (or
+		 * steal the registration from the real monitor).
+		 */
+		millet_handle_loopback(uc.owner, NETLINK_CB(skb).portid);
 		return;
 	}
 
@@ -289,7 +296,7 @@ static void millet_nl_recv(struct sk_buff *skb)
 		spin_unlock_irqrestore(&millet_hook_lock, flags);
 
 		if (fn)
-			fn(&uc, nlh->nlmsg_pid);
+			fn(&uc, NETLINK_CB(skb).portid);
 		return;
 	}
 }

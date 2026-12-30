@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/cred.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/rbtree.h>
@@ -115,12 +116,40 @@ static void millet_vh_binder_reply(void *data,
 	millet_report_binder_common(target_proc, proc, thread, tr, true);
 }
 
+/*
+ * A stat query walks every binder proc and its threads under
+ * binder_procs_lock, which binder_open()/binder_release() also take.
+ * Rate-limit queries and collect the results first so the lock is
+ * never held across millet_sendmsg(): a spamming sender must not be
+ * able to stall binder proc creation system-wide.
+ */
+#define MILLET_BINDER_STAT_MIN_INTERVAL_MS 50
+#define MILLET_BINDER_STAT_MAX 16
+
+struct millet_binder_stat_result {
+	s32 pid;
+	s32 tid;
+	u32 reason;
+};
+
+static unsigned long millet_binder_stat_last_query;
+
 static void millet_binder_query_stat(const struct millet_userconf *uc, u32 src_pid)
 {
+	struct millet_binder_stat_result results[MILLET_BINDER_STAT_MAX];
 	struct hlist_head *procs = READ_ONCE(g_binder_procs);
 	struct mutex *procs_lock;
 	struct binder_proc *proc;
 	u32 target_uid = uc->mod.binder_st.uid;
+	unsigned long now = jiffies;
+	int nr = 0;
+	int i;
+
+	if (millet_binder_stat_last_query &&
+	    time_before(now, millet_binder_stat_last_query +
+			msecs_to_jiffies(MILLET_BINDER_STAT_MIN_INTERVAL_MS)))
+		return;
+	millet_binder_stat_last_query = now;
 
 	if (!procs)
 		return;
@@ -169,23 +198,31 @@ static void millet_binder_query_stat(const struct millet_userconf *uc, u32 src_p
 		}
 		spin_unlock(&proc->inner_lock);
 
-		if (st != BINDER_IN_IDLE) {
-			struct millet_msg msg;
-
-			/*
-			 * Deliver via owner=BINDER_TYPE because millet_monitor
-			 * epoll-listens on SIG/BINDER/PKG sockets and dispatches
-			 * by msg.type (BINDER_ST_TYPE -> reportBinderState).
-			 */
-			millet_fill_common(&msg, BINDER_ST_TYPE, BINDER_TYPE,
-					   MSG_TO_USER, target_uid);
-			msg.mod.k_binder_stat.pid = proc->pid;
-			msg.mod.k_binder_stat.tid = busy_tid ? busy_tid : proc->pid;
-			msg.mod.k_binder_stat.reason = (u32)st;
-			millet_sendmsg(&msg);
+		if (st != BINDER_IN_IDLE &&
+		    nr < MILLET_BINDER_STAT_MAX) {
+			results[nr].pid = proc->pid;
+			results[nr].tid = busy_tid ? busy_tid : proc->pid;
+			results[nr].reason = (u32)st;
+			nr++;
 		}
 	}
 	mutex_unlock(procs_lock);
+
+	for (i = 0; i < nr; i++) {
+		struct millet_msg msg;
+
+		/*
+		 * Deliver via owner=BINDER_TYPE because millet_monitor
+		 * epoll-listens on SIG/BINDER/PKG sockets and dispatches
+		 * by msg.type (BINDER_ST_TYPE -> reportBinderState).
+		 */
+		millet_fill_common(&msg, BINDER_ST_TYPE, BINDER_TYPE,
+				   MSG_TO_USER, target_uid);
+		msg.mod.k_binder_stat.pid = results[i].pid;
+		msg.mod.k_binder_stat.tid = results[i].tid;
+		msg.mod.k_binder_stat.reason = results[i].reason;
+		millet_sendmsg(&msg);
+	}
 }
 
 int millet_binder_init(void)
