@@ -296,8 +296,14 @@ void *lru_gen_eviction(struct page *page, struct mem_cgroup *target_memcg)
 	if (!mem_cgroup_disabled() && !memcg)
 		return NULL;
 
-	lruvec = mem_cgroup_lruvec(pgdat, memcg);
+	/*
+	 * Pages inherited from a dead memcg are reparented to a live
+	 * ancestor; account the eviction and shadow entry there, or
+	 * the refault lookup fails and workingset feedback is lost.
+	 */
+	lruvec = mem_cgroup_page_lruvec_live(page, pgdat);
 	lrugen = &lruvec->lrugen;
+	memcg = lruvec_memcg(lruvec);
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
 	token = (min_seq << LRU_REFS_BITS) | (refs >> 1);
 	token = (token << LRU_GEN_MEMCG_RECLAIM_WIDTH) | memcg_reclaim;

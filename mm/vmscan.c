@@ -5607,7 +5607,7 @@ static ssize_t store_min_ttl(struct kobject *kobj, struct kobj_attribute *attr,
 {
 	unsigned int msecs;
 
-	if (kstrtouint(buf, 0, &msecs))
+	if (kstrtouint(buf, 0, &msecs) || msecs > 10000)
 		return -EINVAL;
 
 	WRITE_ONCE(lru_gen_min_ttl, msecs_to_jiffies(msecs));
@@ -7635,8 +7635,13 @@ restart:
 
 	if (!sc.nr_reclaimed) {
 		count_vm_event(LRU_KSWAPD_NO_PROGRESS);
-		if (!lru_gen_enabled())
-			pgdat->kswapd_failures++;
+		/*
+		 * Count failures with MGLRU too: otherwise the
+		 * hopeless-node backoff in prepare_kswapd_sleep() is
+		 * never reached and kswapd spins on a full node of
+		 * unreclaimable pages.
+		 */
+		pgdat->kswapd_failures++;
 	}
 
 out:
