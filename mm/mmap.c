@@ -2996,9 +2996,12 @@ clear_tree_failed:
 userfaultfd_error:
 munmap_gather_failed:
 end_split_failed:
-	mas_set(&mas_detach, start);
-	mas_for_each(&mas_detach, next, end - 1)
-		vma_mark_detached(next, false);
+	/* Detached VMAs are indexed from zero, not by user address. */
+	if (count) {
+		mas_set(&mas_detach, 0);
+		mas_for_each(&mas_detach, next, count - 1)
+			vma_mark_detached(next, false);
+	}
 
 	__mt_destroy(&mt_detach);
 	userfaultfd_unmap_abort(&uf_new_unmaps);
@@ -3185,7 +3188,7 @@ SYSCALL_DEFINE5(remap_file_pages, unsigned long, start, unsigned long, size,
 		flags |= MAP_LOCKED;
 
 		/* drop PG_Mlocked flag for over-mapped range */
-		for (tmp = vma; tmp && tmp->vm_start >= start + size;
+		for (tmp = vma; tmp && tmp->vm_start < start + size;
 				tmp = find_vma(mm, tmp->vm_end)) {
 			/*
 			 * Split pmd and munlock page on the border
