@@ -25,7 +25,10 @@ struct task_struct;
 #ifdef CONFIG_CGROUP_BPF
 
 extern struct static_key_false cgroup_bpf_enabled_key[MAX_BPF_ATTACH_TYPE];
-#define cgroup_bpf_enabled(type) static_branch_unlikely(&cgroup_bpf_enabled_key[type])
+#define cgroup_bpf_enabled(type) \
+	(__builtin_constant_p(type) ? \
+	 static_branch_unlikely(&cgroup_bpf_enabled_key[type]) : \
+	 atomic_read(&cgroup_bpf_enabled_key[type].key.enabled) > 0)
 
 #define BPF_CGROUP_STORAGE_NEST_MAX	8
 
