@@ -794,6 +794,12 @@ void security_sb_free(struct super_block *sb)
 	call_void_hook(sb_free_security, sb);
 }
 
+int security_fs_context_parse_param(struct fs_context *fc,
+				    struct fs_parameter *param)
+{
+	return call_int_hook(fs_context_parse_param, -ENOPARAM, fc, param);
+}
+
 int security_sb_eat_lsm_opts(char *options, struct security_mnt_opts *opts)
 {
 	char *s = (char *)get_zeroed_page(GFP_KERNEL);

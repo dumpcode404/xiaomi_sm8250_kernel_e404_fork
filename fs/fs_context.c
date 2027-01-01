@@ -14,6 +14,8 @@
 #include <linux/export.h>
 #include <linux/fs.h>
 #include <linux/fs_context.h>
+#include <linux/fs_parser.h>
+#include <linux/security.h>
 #include <linux/namei.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -93,11 +95,127 @@ void put_fs_context(struct fs_context *fc)
 }
 EXPORT_SYMBOL(put_fs_context);
 
+static const struct constant_table common_set_sb_flag[] = {
+	{ "dirsync",	SB_DIRSYNC },
+	{ "lazytime",	SB_LAZYTIME },
+	{ "mand",	SB_MANDLOCK },
+	{ "posixacl",	SB_POSIXACL },
+	{ "ro",		SB_RDONLY },
+	{ "sync",	SB_SYNCHRONOUS },
+};
+
+static const struct constant_table common_clear_sb_flag[] = {
+	{ "async",	SB_SYNCHRONOUS },
+	{ "nolazytime",	SB_LAZYTIME },
+	{ "nomand",	SB_MANDLOCK },
+	{ "rw",		SB_RDONLY },
+	{ "silent",	SB_SILENT },
+};
+
+static const char *const forbidden_sb_flag[] = {
+	"bind",
+	"dev",
+	"exec",
+	"move",
+	"noatime",
+	"nodev",
+	"nodiratime",
+	"noexec",
+	"norelatime",
+	"nostrictatime",
+	"nosuid",
+	"private",
+	"rec",
+	"relatime",
+	"remount",
+	"shared",
+	"slave",
+	"strictatime",
+	"suid",
+	"unbindable",
+};
+
+/*
+ * Check for a common mount option that manipulates s_flags,
+ * mirroring vfs_parse_sb_flag() in the donor fs/fs_context.c.
+ */
+static int vfs_parse_sb_flag(struct fs_context *fc, const char *key)
+{
+	unsigned int token;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(forbidden_sb_flag); i++)
+		if (strcmp(key, forbidden_sb_flag[i]) == 0)
+			return -EINVAL;
+
+	token = lookup_constant(common_set_sb_flag, key, 0);
+	if (token) {
+		fc->sb_flags |= token;
+		fc->sb_flags_mask |= token;
+		return 0;
+	}
+
+	token = lookup_constant(common_clear_sb_flag, key, 0);
+	if (token) {
+		fc->sb_flags &= ~token;
+		fc->sb_flags_mask |= token;
+		return 0;
+	}
+
+	return -ENOPARAM;
+}
+
+/*
+ * Parse one parameter the donor way: common sb flags first, then
+ * the LSM (security_fs_context_parse_param), then the
+ * filesystem, then the default "source" handling.  LSM options
+ * in a monolithic mount string (context= and friends) have
+ * already been eaten by mount_fs() through
+ * security_sb_eat_lsm_opts() before generic_parse_monolithic()
+ * runs, which is this tree's equivalent of the donor's
+ * sb_eat_lsm_opts hook; no LSM here implements
+ * fs_context_parse_param yet, so that hook returns -ENOPARAM and
+ * the parameter falls through to the filesystem, exactly as a
+ * donor LSM that does not claim it.
+ */
 int vfs_parse_fs_param(struct fs_context *fc, struct fs_parameter *param)
 {
-	if (!fc->ops || !fc->ops->parse_param)
-		return -ENOPARAM;
-	return fc->ops->parse_param(fc, param);
+	int ret;
+
+	if (!param->key)
+		return invalf(fc, "Unnamed parameter\n");
+
+	ret = vfs_parse_sb_flag(fc, param->key);
+	if (ret != -ENOPARAM)
+		return ret;
+
+	ret = security_fs_context_parse_param(fc, param);
+	if (ret != -ENOPARAM)
+		return ret;
+
+	if (fc->ops && fc->ops->parse_param) {
+		ret = fc->ops->parse_param(fc, param);
+		if (ret != -ENOPARAM)
+			return ret;
+	}
+
+	if (strcmp(param->key, "source") == 0) {
+		if (param->type != fs_value_is_string)
+			return invalf(fc, "VFS: Non-string source");
+		/*
+		 * mount_fs() presets fc->source from the mount name;
+		 * an explicit source= parameter replaces it instead
+		 * of failing with "Multiple sources" as the donor
+		 * would for a second source parameter.
+		 */
+		kfree(fc->source);
+		fc->source = param->string;
+		param->string = NULL;
+		return 0;
+	}
+
+	return invalf(fc, "%s: Unknown parameter '%s'",
+		      fc->fs_type->name, param->key);
 }
 EXPORT_SYMBOL(vfs_parse_fs_param);
 
@@ -105,47 +223,57 @@ int vfs_parse_fs_string(struct fs_context *fc, const char *key,
 			const char *value, size_t v_size)
 {
 	struct fs_parameter param = {
-		.key = key,
-		.type = value ? fs_value_is_string : fs_value_is_flag,
-		.string = (char *)value,
-		.size = v_size,
+		.key	= key,
+		.type	= value ? fs_value_is_string : fs_value_is_flag,
+		.size	= v_size,
 	};
+	int ret;
 
-	return vfs_parse_fs_param(fc, &param);
+	if (v_size > 0) {
+		param.string = kmemdup_nul(value, v_size, GFP_KERNEL);
+		if (!param.string)
+			return -ENOMEM;
+	}
+
+	ret = vfs_parse_fs_param(fc, &param);
+	kfree(param.string);
+	return ret;
 }
 EXPORT_SYMBOL(vfs_parse_fs_string);
 
 /*
  * Parse a legacy comma-separated mount option string into
  * ->parse_param calls, mirroring generic_parse_monolithic().
+ * LSM options were already eaten by mount_fs() (see above), so
+ * unlike the donor this does not call security_sb_eat_lsm_opts()
+ * again on the same string.
  */
 int generic_parse_monolithic(struct fs_context *fc, void *data)
 {
-	char *options = data, *p;
+	char *options = data, *key;
+	int ret = 0;
 
 	if (!options)
 		return 0;
 
-	while ((p = strsep(&options, ",")) != NULL) {
-		struct fs_parameter param;
-		char *value;
-		int ret;
+	while ((key = strsep(&options, ",")) != NULL) {
+		if (*key) {
+			size_t v_len = 0;
+			char *value = strchr(key, '=');
 
-		if (!*p)
-			continue;
-		value = strchr(p, '=');
-		if (value)
-			*value++ = '\0';
-		param.key = p;
-		param.type = value ? fs_value_is_string : fs_value_is_flag;
-		param.string = value;
-		param.size = value ? strlen(value) : 0;
-		param.dirfd = -EBADF;
-		ret = vfs_parse_fs_param(fc, &param);
-		if (ret)
-			return ret;
+			if (value) {
+				if (value == key)
+					continue;
+				*value++ = 0;
+				v_len = strlen(value);
+			}
+			ret = vfs_parse_fs_string(fc, key, value, v_len);
+			if (ret < 0)
+				break;
+		}
 	}
-	return 0;
+
+	return ret;
 }
 EXPORT_SYMBOL(generic_parse_monolithic);
 

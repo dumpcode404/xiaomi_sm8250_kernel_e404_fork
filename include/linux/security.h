@@ -55,6 +55,8 @@ struct xattr;
 struct kernfs_node;
 struct xfrm_sec_ctx;
 struct mm_struct;
+struct fs_context;
+struct fs_parameter;
 
 /* Default (no) options for the capable function */
 #define CAP_OPT_NONE 0x0
@@ -284,6 +286,8 @@ void security_bprm_committing_creds(struct linux_binprm *bprm);
 void security_bprm_committed_creds(struct linux_binprm *bprm);
 int security_sb_alloc(struct super_block *sb);
 void security_sb_free(struct super_block *sb);
+int security_fs_context_parse_param(struct fs_context *fc,
+				    struct fs_parameter *param);
 int security_sb_eat_lsm_opts(char *options, struct security_mnt_opts *opts);
 int security_sb_remount(struct super_block *sb, struct security_mnt_opts *opts);
 int security_sb_kern_mount(struct super_block *sb, int flags,
@@ -598,6 +602,12 @@ static inline int security_sb_alloc(struct super_block *sb)
 
 static inline void security_sb_free(struct super_block *sb)
 { }
+
+static inline int security_fs_context_parse_param(struct fs_context *fc,
+						  struct fs_parameter *param)
+{
+	return -ENOPARAM;
+}
 
 static inline int security_sb_eat_lsm_opts(char *options,
 					   struct security_mnt_opts *opts)
