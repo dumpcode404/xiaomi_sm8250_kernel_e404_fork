@@ -361,47 +361,8 @@ void bpf_map_init_from_attr(struct bpf_map *map, union bpf_attr *attr)
 	map->max_entries = attr->max_entries;
 	map->map_flags = bpf_map_flags_retain_permanent(attr->map_flags);
 	map->numa_node = bpf_map_attr_numa_node(attr);
-	map->memory.user = NULL;
-	map->memory.pages = 0;
 }
 
-int bpf_map_charge_init(struct bpf_map_memory *mem, u64 size)
-{
-	u64 pages = round_up(size, PAGE_SIZE) >> PAGE_SHIFT;
-	unsigned long limit;
-
-	mem->user = get_current_user();
-	mem->pages = pages;
-	atomic_long_add(pages, &mem->user->locked_vm);
-	limit = rlimit(RLIMIT_MEMLOCK) >> PAGE_SHIFT;
-	if (atomic_long_read(&mem->user->locked_vm) > limit &&
-	    !capable(CAP_SYS_RESOURCE)) {
-		bpf_map_charge_finish(mem);
-		return -EPERM;
-	}
-	return 0;
-}
-EXPORT_SYMBOL_GPL(bpf_map_charge_init);
-
-void bpf_map_charge_finish(struct bpf_map_memory *mem)
-{
-	if (!mem->user)
-		return;
-	atomic_long_sub(mem->pages, &mem->user->locked_vm);
-	free_uid(mem->user);
-	mem->user = NULL;
-	mem->pages = 0;
-}
-EXPORT_SYMBOL_GPL(bpf_map_charge_finish);
-
-void bpf_map_charge_move(struct bpf_map_memory *dst,
-			 struct bpf_map_memory *src)
-{
-	*dst = *src;
-	src->user = NULL;
-	src->pages = 0;
-}
-EXPORT_SYMBOL_GPL(bpf_map_charge_move);
 
 static int bpf_map_alloc_id(struct bpf_map *map)
 {
@@ -512,7 +473,6 @@ static void bpf_map_free_deferred(struct work_struct *work)
 	struct bpf_map *map = container_of(work, struct bpf_map, work);
 
 	security_bpf_map_free(map);
-	bpf_map_charge_finish(&map->memory);
 	bpf_map_release_memcg(map);
 	/* implementation dependent freeing */
 	map->ops->map_free(map);
