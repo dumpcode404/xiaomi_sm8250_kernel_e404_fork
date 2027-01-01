@@ -128,5 +128,6 @@ extern int unshare_fd(unsigned long unshare_flags, unsigned int max_fds,
               struct files_struct **new_fdp);
 
 extern struct kmem_cache *files_cachep;
+struct file *task_lookup_next_fd_rcu(struct task_struct *task, unsigned int *fd);
 
 #endif /* __LINUX_FDTABLE_H */

@@ -263,6 +263,7 @@ extern int sysctl_tcp_delack_seg;
 extern int sysctl_tcp_use_userconfig;
 
 extern struct percpu_counter tcp_sockets_allocated;
+int tcp_set_window_clamp(struct sock *sk, int val);
 extern unsigned long tcp_memory_pressure;
 
 /* optimized version of sk_under_memory_pressure() for TCP sockets */
