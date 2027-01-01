@@ -7,6 +7,7 @@
 #define _MSM_EXT_DISPLAY_H_
 
 #include <linux/device.h>
+#include <linux/errno.h>
 #include <linux/platform_device.h>
 #include <linux/extcon.h>
 
@@ -168,6 +169,7 @@ struct msm_ext_disp_data {
  *  @pdev: platform device pointer
  *  @codec_ops: audio codec operations
  */
+#ifdef CONFIG_MSM_EXT_DISPLAY
 int msm_ext_disp_register_audio_codec(struct platform_device *pdev,
 		struct msm_ext_disp_audio_codec_ops *ops);
 
@@ -201,5 +203,41 @@ int msm_ext_disp_register_intf(struct platform_device *pdev,
  */
 int msm_ext_disp_deregister_intf(struct platform_device *pdev,
 		struct msm_ext_disp_init_data *init_data);
+#else
+static inline int msm_ext_disp_register_audio_codec(
+		struct platform_device *pdev,
+		struct msm_ext_disp_audio_codec_ops *ops)
+{
+	return -ENODEV;
+}
+
+static inline int msm_ext_disp_select_audio_codec(
+		struct platform_device *pdev,
+		struct msm_ext_disp_codec_id *codec)
+{
+	return -ENODEV;
+}
+
+static inline int msm_hdmi_register_audio_codec(
+		struct platform_device *pdev,
+		struct msm_ext_disp_audio_codec_ops *ops)
+{
+	return -ENODEV;
+}
+
+static inline int msm_ext_disp_register_intf(
+		struct platform_device *pdev,
+		struct msm_ext_disp_init_data *init_data)
+{
+	return -ENODEV;
+}
+
+static inline int msm_ext_disp_deregister_intf(
+		struct platform_device *pdev,
+		struct msm_ext_disp_init_data *init_data)
+{
+	return -ENODEV;
+}
+#endif /* CONFIG_MSM_EXT_DISPLAY */
 
 #endif /*_MSM_EXT_DISPLAY_H_*/
