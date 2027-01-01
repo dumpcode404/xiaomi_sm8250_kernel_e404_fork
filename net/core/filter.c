@@ -1986,7 +1986,7 @@ BPF_CALL_5(bpf_l4_csum_replace, struct sk_buff *, skb, u32, offset,
 		if (unlikely(from != 0))
 			return -EINVAL;
 
-		inet_proto_csum_replace_by_diff(ptr, skb, to, is_pseudo, is_ipv6);
+		inet_proto_csum_replace_by_diff(ptr, skb, to, is_pseudo);
 		break;
 	case 2:
 		inet_proto_csum_replace2(ptr, skb, from, to, is_pseudo);
@@ -5396,7 +5396,7 @@ static int bpf_fib_set_fwd_params(struct bpf_fib_lookup *params,
 static int bpf_ipv4_fib_lookup(struct net *net, struct bpf_fib_lookup *params,
 			       u32 flags, bool check_mtu)
 {
-	struct fib_nh_common *nhc;
+	struct fib_nh *nh;
 	struct in_device *in_dev;
 	struct neighbour *neigh;
 	struct net_device *dev;
@@ -5465,7 +5465,7 @@ static int bpf_ipv4_fib_lookup(struct net *net, struct bpf_fib_lookup *params,
 	if (res.type != RTN_UNICAST)
 		return BPF_FIB_LKUP_RET_NOT_FWDED;
 
-	if (fib_info_num_path(res.fi) > 1)
+	if (res.fi->fib_nhs > 1)
 		fib_select_path(net, &res, &fl4, NULL);
 
 	if (check_mtu) {
@@ -5476,13 +5476,13 @@ static int bpf_ipv4_fib_lookup(struct net *net, struct bpf_fib_lookup *params,
 		}
 	}
 
-	nhc = res.nhc;
+	nh = &FIB_RES_NH(res);
 
 	/* do not handle lwt encaps right now */
-	if (nhc->nhc_lwtstate)
+	if (nh->fib_nh_lws)
 		return BPF_FIB_LKUP_RET_UNSUPP_LWT;
 
-	dev = nhc->nhc_dev;
+	dev = nh->fib_nh_dev;
 
 	params->rt_metric = res.fi->fib_priority;
 	params->ifindex = dev->ifindex;
@@ -5490,19 +5490,11 @@ static int bpf_ipv4_fib_lookup(struct net *net, struct bpf_fib_lookup *params,
 	/* xdp and cls_bpf programs are run in RCU-bh so
 	 * rcu_read_lock_bh is not needed here
 	 */
-	if (likely(nhc->nhc_gw_family != AF_INET6)) {
-		if (nhc->nhc_gw_family)
-			params->ipv4_dst = nhc->nhc_gw.ipv4;
+	if (nh->fib_nh_gw4)
+		params->ipv4_dst = nh->fib_nh_gw4;
 
-		neigh = __ipv4_neigh_lookup_noref(dev,
-						 (__force u32)params->ipv4_dst);
-	} else {
-		struct in6_addr *dst = (struct in6_addr *)params->ipv6_dst;
-
-		params->family = AF_INET6;
-		*dst = nhc->nhc_gw.ipv6;
-		neigh = __ipv6_neigh_lookup_noref_stub(dev, dst);
-	}
+	neigh = __ipv4_neigh_lookup_noref(dev,
+					  (__force u32)params->ipv4_dst);
 
 	if (!neigh || !(neigh->nud_state & NUD_VALID))
 		return BPF_FIB_LKUP_RET_NO_NEIGH;
@@ -5517,7 +5509,7 @@ static int bpf_ipv6_fib_lookup(struct net *net, struct bpf_fib_lookup *params,
 {
 	struct in6_addr *src = (struct in6_addr *) params->ipv6_src;
 	struct in6_addr *dst = (struct in6_addr *) params->ipv6_dst;
-	struct fib6_result res = {};
+	struct fib6_info *f6i;
 	struct neighbour *neigh;
 	struct net_device *dev;
 	struct inet6_dev *idev;
@@ -5565,22 +5557,23 @@ static int bpf_ipv6_fib_lookup(struct net *net, struct bpf_fib_lookup *params,
 		if (unlikely(!tb))
 			return BPF_FIB_LKUP_RET_NOT_FWDED;
 
-		err = ipv6_stub->fib6_table_lookup(net, tb, oif, &fl6, &res,
-						   strict);
+		f6i = ipv6_stub->fib6_table_lookup(net, tb, oif, &fl6, strict);
+		err = IS_ERR_OR_NULL(f6i) ? -ENETUNREACH : 0;
 	} else {
 		fl6.flowi6_mark = 0;
 		fl6.flowi6_secid = 0;
 		fl6.flowi6_tun_key.tun_id = 0;
 		fl6.flowi6_uid = sock_net_uid(net, NULL);
 
-		err = ipv6_stub->fib6_lookup(net, oif, &fl6, &res, strict);
+		f6i = ipv6_stub->fib6_lookup(net, oif, &fl6, strict);
+		err = IS_ERR_OR_NULL(f6i) ? -ENETUNREACH : 0;
 	}
 
-	if (unlikely(err || IS_ERR_OR_NULL(res.f6i) ||
-		     res.f6i == net->ipv6.fib6_null_entry))
+	if (unlikely(err || IS_ERR_OR_NULL(f6i) ||
+		     f6i == net->ipv6.fib6_null_entry))
 		return BPF_FIB_LKUP_RET_NOT_FWDED;
 
-	switch (res.fib6_type) {
+	switch (f6i->fib6_type) {
 	/* only unicast is forwarded */
 	case RTN_UNICAST:
 		break;
@@ -5594,25 +5587,25 @@ static int bpf_ipv6_fib_lookup(struct net *net, struct bpf_fib_lookup *params,
 		return BPF_FIB_LKUP_RET_NOT_FWDED;
 	}
 
-	ipv6_stub->fib6_select_path(net, &res, &fl6, fl6.flowi6_oif,
-				    fl6.flowi6_oif != 0, NULL, strict);
+	f6i = ipv6_stub->fib6_multipath_select(net, f6i, &fl6,
+					       fl6.flowi6_oif, NULL, strict);
 
 	if (check_mtu) {
-		mtu = ipv6_stub->ip6_mtu_from_fib6(&res, dst, src);
+		mtu = ipv6_stub->ip6_mtu_from_fib6(f6i, dst, src);
 		if (params->tot_len > mtu) {
 			params->mtu_result = mtu; /* union with tot_len */
 			return BPF_FIB_LKUP_RET_FRAG_NEEDED;
 		}
 	}
 
-	if (res.nh->fib_nh_lws)
+	if (f6i->fib6_nh.nh_lwtstate)
 		return BPF_FIB_LKUP_RET_UNSUPP_LWT;
 
-	if (res.nh->fib_nh_gw_family)
-		*dst = res.nh->fib_nh_gw6;
+	if (!ipv6_addr_any(&f6i->fib6_nh.nh_gw))
+		*dst = f6i->fib6_nh.nh_gw;
 
-	dev = res.nh->fib_nh_dev;
-	params->rt_metric = res.f6i->fib6_metric;
+	dev = f6i->fib6_nh.nh_dev;
+	params->rt_metric = f6i->fib6_metric;
 	params->ifindex = dev->ifindex;
 
 	/* xdp and cls_bpf programs are run in RCU-bh so rcu_read_lock_bh is
@@ -10738,7 +10731,9 @@ const struct bpf_func_proto bpf_skc_to_udp6_sock_proto = {
 
 BPF_CALL_1(bpf_sock_from_file, struct file *, file)
 {
-	return (unsigned long)sock_from_file(file);
+	int err;
+
+	return (unsigned long)sock_from_file(file, &err);
 }
 
 BTF_ID_LIST(bpf_sock_from_file_btf_ids)
