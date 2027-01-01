@@ -268,7 +268,7 @@ int fs_lookup_param(struct fs_context *fc,
 		return invalf(fc, "%s: not usable as path", param->key);
 	}
 
-	ret = filename_lookup(param->dirfd, f, flags, _path, NULL);
+	ret = kern_path(f->name, flags, _path);
 	if (ret < 0) {
 		errorf(fc, "%s: Lookup failure for '%s'", param->key, f->name);
 		goto out;
