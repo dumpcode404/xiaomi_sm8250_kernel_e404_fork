@@ -4294,7 +4294,6 @@ CONFIG_QCA_CLD_WLAN_PROFILE="qca6390"
 # Qualcomm technologies inc. MSM specific device drivers
 #
 # CONFIG_MSM_EXT_DISPLAY is not set
-CONFIG_HDMI=y
 CONFIG_QPNP_REVID=y
 CONFIG_SPS=y
 # CONFIG_SPS_SUPPORT_BAMDMA is not set
