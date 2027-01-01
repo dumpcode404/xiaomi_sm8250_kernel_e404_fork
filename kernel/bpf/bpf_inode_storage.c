@@ -20,12 +20,15 @@
 
 DEFINE_BPF_STORAGE_CACHE(inode_cache);
 
-/* The owner is the blob: the inode can be freed ahead of it. */
 static struct bpf_local_storage __rcu **
 inode_storage_ptr(void *owner)
 {
-	struct bpf_storage_blob *bsb = owner;
+	struct inode *inode = owner;
+	struct bpf_storage_blob *bsb;
 
+	bsb = bpf_inode(inode);
+	if (!bsb)
+		return NULL;
 	return &bsb->storage;
 }
 
@@ -49,7 +52,7 @@ static struct bpf_local_storage_data *inode_storage_lookup(struct inode *inode,
 	return bpf_local_storage_lookup(inode_storage, smap, cacheit_lockit);
 }
 
-void bpf_inode_storage_free(void *inode_security)
+void bpf_inode_storage_free(struct inode *inode)
 {
 	struct bpf_local_storage_elem *selem;
 	struct bpf_local_storage *local_storage;
@@ -57,7 +60,9 @@ void bpf_inode_storage_free(void *inode_security)
 	struct bpf_storage_blob *bsb;
 	struct hlist_node *n;
 
-	bsb = inode_security + bpf_lsm_blob_sizes.lbs_inode;
+	bsb = bpf_inode(inode);
+	if (!bsb)
+		return;
 
 	rcu_read_lock();
 
@@ -116,20 +121,18 @@ static int bpf_fd_inode_storage_update_elem(struct bpf_map *map, void *key,
 {
 	struct bpf_local_storage_data *sdata;
 	struct file *f;
-	struct bpf_storage_blob *bsb;
 	int fd;
 
 	fd = *(int *)key;
 	f = fget_raw(fd);
 	if (!f)
 		return -EBADF;
-	bsb = bpf_inode(f->f_inode);
-	if (!bsb) {
+	if (!inode_storage_ptr(f->f_inode)) {
 		fput(f);
 		return -EBADF;
 	}
 
-	sdata = bpf_local_storage_update(bsb,
+	sdata = bpf_local_storage_update(f->f_inode,
 					 (struct bpf_local_storage_map *)map,
 					 value, map_flags);
 	fput(f);
@@ -168,34 +171,28 @@ BPF_CALL_4(bpf_inode_storage_get, struct bpf_map *, map, struct inode *, inode,
 	   void *, value, u64, flags)
 {
 	struct bpf_local_storage_data *sdata;
-	struct bpf_storage_blob *bsb;
 
 	if (flags & ~(BPF_LOCAL_STORAGE_GET_F_CREATE))
 		return (unsigned long)NULL;
 
-	if (!inode)
-		return (unsigned long)NULL;
-
-	/* explicitly check that the blob is not
+	/* explicitly check that the inode_storage_ptr is not
 	 * NULL as inode_storage_lookup returns NULL in this case and
 	 * bpf_local_storage_update expects the owner to have a
 	 * valid storage pointer.
 	 */
-	bsb = bpf_inode(inode);
-	if (!bsb)
+	if (!inode || !inode_storage_ptr(inode))
 		return (unsigned long)NULL;
 
 	sdata = inode_storage_lookup(inode, map, true);
 	if (sdata)
 		return (unsigned long)sdata->data;
 
-	/* This helper must only be called from places where the lifetime of the
-	 * inode is guaranteed. Either by being refcounted or by being protected
-	 * by an RCU read-side critical section.
+	/* This helper must only called from where the inode is guaranteed
+	 * to have a refcount and cannot be freed.
 	 */
 	if (flags & BPF_LOCAL_STORAGE_GET_F_CREATE) {
 		sdata = bpf_local_storage_update(
-			bsb, (struct bpf_local_storage_map *)map, value,
+			inode, (struct bpf_local_storage_map *)map, value,
 			BPF_NOEXIST);
 		return IS_ERR(sdata) ? (unsigned long)NULL :
 					     (unsigned long)sdata->data;
@@ -210,9 +207,8 @@ BPF_CALL_2(bpf_inode_storage_delete,
 	if (!inode)
 		return -EINVAL;
 
-	/* This helper must only be called from places where the lifetime of the
-	 * inode is guaranteed. Either by being refcounted or by being protected
-	 * by an RCU read-side critical section.
+	/* This helper must only called from where the inode is guaranteed
+	 * to have a refcount and cannot be freed.
 	 */
 	return inode_storage_delete(inode, map);
 }
@@ -226,16 +222,6 @@ static int notsupp_get_next_key(struct bpf_map *map, void *key,
 static struct bpf_map *inode_storage_map_alloc(union bpf_attr *attr)
 {
 	struct bpf_local_storage_map *smap;
-
-	/*
-	 * Do not allow allocation of BPF_MAP_TYPE_INODE_STORAGE if the BPF LSM
-	 * was not initialized by the LSM framework at boot. Without proper
-	 * initialization, the BPF inode security blob offset remains unprepared,
-	 * causing bpf_inode() to calculate an invalid memory offset and corrupt
-	 * inode->i_security.
-	 */
-	if (!bpf_lsm_initialized)
-		return ERR_PTR(-EOPNOTSUPP);
 
 	smap = bpf_local_storage_map_alloc(attr);
 	if (IS_ERR(smap))
