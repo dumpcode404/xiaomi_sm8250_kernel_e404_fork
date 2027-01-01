@@ -1286,8 +1286,24 @@ mount_fs(struct file_system_type *type, int flags, const char *name, struct vfsm
 
 	if (type->mount2)
 		root = type->mount2(mnt, type, flags, name, data);
-	else
+	else if (type->mount)
 		root = type->mount(type, flags, name, data);
+	else if (type->init_fs_context) {
+		struct fs_context *fc;
+
+		fc = fs_context_for_mount(type, flags);
+		if (IS_ERR(fc)) {
+			root = ERR_CAST(fc);
+		} else {
+			fc->source = kstrdup(name ? name : "none", GFP_KERNEL);
+			error = generic_parse_monolithic(fc, data);
+			if (!error)
+				error = vfs_get_tree(fc);
+			root = error ? ERR_PTR(error) : dget(fc->root);
+			put_fs_context(fc);
+		}
+	} else
+		root = ERR_PTR(-EINVAL);
 	if (IS_ERR(root)) {
 		error = PTR_ERR(root);
 		goto out_free_secdata;
