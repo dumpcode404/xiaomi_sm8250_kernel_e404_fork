@@ -1451,6 +1451,7 @@
  *     @what: kernel feature being accessed
  */
 struct fs_parameter;
+struct security_mnt_opts;
 struct fs_context;
 
 union security_list_options {
