@@ -1456,6 +1456,9 @@ union security_list_options {
 	#undef LSM_HOOK
 };
 
+struct fs_parameter;
+struct fs_context;
+
 struct security_hook_heads {
 	#define LSM_HOOK(RET, DEFAULT, NAME, ...) struct hlist_head NAME;
 	#include "lsm_hook_defs.h"
