@@ -77,6 +77,7 @@
 #include <linux/poll.h>
 #include <linux/cache.h>
 #include <linux/module.h>
+#include <linux/indirect_call_wrapper.h>
 #include <linux/highmem.h>
 #include <linux/mount.h>
 #include <linux/security.h>
@@ -2074,6 +2075,9 @@ SYSCALL_DEFINE5(setsockopt, int, fd, int, level, int, optname,
  *	Get a socket option. Because we don't know the option lengths we have
  *	to pass a user mode parameter for the protocols to sort out.
  */
+
+INDIRECT_CALLABLE_DECLARE(bool tcp_bpf_bypass_getsockopt(int level,
+							 int optname));
 
 static int __sys_getsockopt(int fd, int level, int optname,
 			    char __user *optval, int __user *optlen)

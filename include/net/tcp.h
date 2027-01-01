@@ -2260,6 +2260,7 @@ struct sk_psock;
 
 #ifdef CONFIG_BPF_STREAM_PARSER
 struct proto *tcp_bpf_get_proto(struct sock *sk, struct sk_psock *psock);
+bool tcp_bpf_bypass_getsockopt(int level, int optname);
 void tcp_bpf_clone(const struct sock *sk, struct sock *newsk);
 #else
 static inline void tcp_bpf_clone(const struct sock *sk, struct sock *newsk)
