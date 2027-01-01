@@ -114,6 +114,16 @@ static inline bool mmap_read_trylock(struct mm_struct *mm)
 	return down_read_trylock(&mm->mmap_sem) != 0;
 }
 
+static inline bool mmap_read_trylock_non_owner(struct mm_struct *mm)
+{
+	return mmap_read_trylock(mm);
+}
+
+static inline void mmap_read_unlock_non_owner(struct mm_struct *mm)
+{
+	up_read(&mm->mmap_sem);
+}
+
 static inline void mmap_read_unlock(struct mm_struct *mm)
 {
 	up_read(&mm->mmap_sem);
