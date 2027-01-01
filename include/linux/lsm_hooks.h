@@ -1450,14 +1450,14 @@
  *
  *     @what: kernel feature being accessed
  */
+struct fs_parameter;
+struct fs_context;
+
 union security_list_options {
 	#define LSM_HOOK(RET, DEFAULT, NAME, ...) RET (*NAME)(__VA_ARGS__);
 	#include "lsm_hook_defs.h"
 	#undef LSM_HOOK
 };
-
-struct fs_parameter;
-struct fs_context;
 
 struct security_hook_heads {
 	#define LSM_HOOK(RET, DEFAULT, NAME, ...) struct hlist_head NAME;
