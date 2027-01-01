@@ -1347,6 +1347,17 @@ static inline void *nla_memdup(const struct nlattr *src, gfp_t gfp)
  *
  * Returns the container attribute
  */
+static inline struct nlattr *nla_nest_start_noflag(struct sk_buff *skb,
+						   int attrtype)
+{
+	struct nlattr *start = (struct nlattr *)skb_tail_pointer(skb);
+
+	if (nla_put(skb, attrtype, 0, NULL) < 0)
+		return NULL;
+
+	return start;
+}
+
 static inline struct nlattr *nla_nest_start(struct sk_buff *skb, int attrtype)
 {
 	struct nlattr *start = (struct nlattr *)skb_tail_pointer(skb);

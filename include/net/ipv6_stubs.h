@@ -46,6 +46,9 @@ struct ipv6_stub {
 			      const struct in6_addr *solicited_addr,
 			      bool router, bool solicited, bool override, bool inc_opt);
 	struct neigh_table *nd_tbl;
+	int (*ipv6_route_input)(struct sk_buff *skb);
+	int (*ipv6_dst_lookup)(struct net *net, struct sock *sk,
+			       struct dst_entry **dst, struct flowi6 *fl6);
 };
 extern const struct ipv6_stub *ipv6_stub __read_mostly;
 
